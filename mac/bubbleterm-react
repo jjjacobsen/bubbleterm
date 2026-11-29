@@ -20,6 +20,8 @@ const tapbacks = [
 
 const sqlQuote = value => "'" + value.replace(/'/g, "''") + "'";
 const shellQuote = value => "'" + value.replace(/'/g, "'\\''") + "'";
+const calendarMarker = "CAST('__kIMCalendarEventAttributeName' AS BLOB)";
+const mentionMarker = "CAST('__kIMMentionConfirmedMention' AS BLOB)";
 
 function query(sql) {
     const path = ObjC.unwrap($.NSHomeDirectory()) + '/Library/Messages/chat.db';
@@ -153,29 +155,41 @@ function archivedEditMayMatch(summary, text) {
     }
 }
 
-function textMinuteIsUnique(chat, guid, text, minute) {
+function textMinuteIsUnique(chat, guid, text, minute, exactTextView = false) {
     const needle = sqlQuote(text);
     // AX has no date. Check all dates and directions, including captions and edits.
     const competitors = query(`
         SELECT CASE WHEN m.date > 0 THEN m.date / 1000000000 + 978307200 END AS seconds,
                COALESCE(instr(m.text, ${needle}) > 0 OR instr(m.attributedBody, CAST(${needle} AS BLOB)) > 0, 0) AS hasText,
-               hex(m.message_summary_info) AS summary
+               hex(m.message_summary_info) AS summary, m.text, hex(m.attributedBody) AS body,
+               m.service IS 'iMessage' AND m.part_count IS 1 AND m.thread_originator_guid IS NULL
+                   AND m.balloon_bundle_id IS NULL AND COALESCE(m.date_edited, 0) = 0
+                   AND COALESCE(m.date_retracted, 0) = 0 AND COALESCE(m.is_system_message, 0) = 0
+                   AND COALESCE(m.item_type, 0) = 0 AND NOT EXISTS (
+                       SELECT 1 FROM message_attachment_join ma WHERE ma.message_id = m.ROWID)
+                   AND COALESCE(instr(m.attributedBody, ${calendarMarker}), 0) = 0
+                   AND COALESCE(instr(m.attributedBody, ${mentionMarker}), 0) = 0 AS plain
         FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
         WHERE j.chat_id = ${chat} AND m.guid COLLATE BINARY <> ${guid}
           AND COALESCE(m.associated_message_type, 0) = 0
           AND (COALESCE(m.date_edited, 0) <> 0 OR hasText)`);
-    return !competitors.some(row => (!row.seconds || clock(row.seconds) === minute) &&
-        (row.hasText || archivedEditMayMatch(row.summary, text)));
+    return !competitors.some(row => {
+        if (row.seconds && clock(row.seconds) !== minute) return false;
+        if (!row.hasText) return archivedEditMayMatch(row.summary, text);
+        // Only the exact AX text value rule can rule out a longer, plain message.
+        if (!exactTextView || !row.seconds || !row.plain) return true;
+        const body = row.body ? messageText({ text: null, body: row.body }) : row.text;
+        return !body || /[\x00\ufffc\ufffd]/.test(body) || body === text || (row.text !== null && row.text !== body);
+    });
 }
 
 function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
-    const mentionMarker = "CAST('__kIMMentionConfirmedMention' AS BLOB)";
     const rows = query(`
         SELECT c.guid AS chatGUID, c.chat_identifier AS identifier, c.service_name AS chatService,
                CAST(m.ROWID AS TEXT) AS id, CAST(m.date AS TEXT) AS date, m.guid,
                m.is_from_me AS outgoing, m.service, m.thread_originator_guid AS origin,
                m.date / 1000000000 + 978307200 AS seconds, m.part_count AS parts,
-               instr(m.attributedBody, CAST('__kIMCalendarEventAttributeName' AS BLOB)) > 0 AS calendarEvent,
+               instr(m.attributedBody, ${calendarMarker}) > 0 AS calendarEvent,
                instr(m.attributedBody, ${mentionMarker}) > 0 AS mention,
                m.text, hex(m.attributedBody) AS body
         FROM chat c
@@ -240,7 +254,7 @@ function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
             throw new Error('Target text is not unique for that sender direction in this chat');
         }
         textMinute = clock(target.seconds);
-        if (!textMinuteIsUnique(chat, guid, text, textMinute)) {
+        if (!textMinuteIsUnique(chat, guid, text, textMinute, true)) {
             throw new Error('Target text and clock time do not identify a unique balloon in this chat');
         }
     }
@@ -461,12 +475,15 @@ function targetOwners(view, target) {
         return visible.flatMap(row => {
             const description = value(row, 'AXDescription');
             const separator = description?.indexOf(', ') ?? -1;
-            if (separator < 1 || description.slice(separator + 2) !== target.text + ', ' + target.textMinute) return [];
-            const sender = description.slice(0, separator);
-            if (target.outgoing ? sender !== 'Your iMessage' : sender.startsWith('Your ')) return [];
-            return children(row).filter(owner => role(owner) === 'AXGroup' && identifier(owner) === 'Sticker' &&
-                value(owner, 'AXDescription') === description && children(owner).filter(balloon =>
-                    identifier(balloon) === 'CKBalloonTextView' && value(balloon, 'AXValue') === target.text).length === 1);
+            // Tapbacks can add annotations between the text and the clock time.
+            if (separator < 1 || !description.slice(separator + 2).startsWith(target.text + ', ') ||
+                !description.endsWith(', ' + target.textMinute)) return [];
+            if (!matchingSender(description.slice(0, separator), target.outgoing)) return [];
+            return children(row).filter(owner => {
+                if (role(owner) !== 'AXGroup' || identifier(owner) !== 'Sticker' || value(owner, 'AXDescription') !== description) return false;
+                const balloons = children(owner).filter(balloon => identifier(balloon) === 'CKBalloonTextView');
+                return balloons.length === 1 && value(balloons[0], 'AXValue') === target.text;
+            });
         });
     }
     return visible.flatMap(row => {
