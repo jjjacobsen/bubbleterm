@@ -130,17 +130,42 @@ function mediaAnchors(chat, target, caption, competitors) {
     return anchors;
 }
 
+function archivedEditMayMatch(summary, text) {
+    // Expanded edit history can expose older revisions. Check every edited part, not just the latest text.
+    const input = '/usr/bin/printf %s ' + shellQuote(summary) + ' | /usr/bin/xxd -r -p';
+    const extract = (key, type) => input + ' | /usr/bin/plutil -extract ' + key + ' raw -expect ' + type + ' -o - -- -';
+    try {
+        const parts = shell.doShellScript(extract('ec', 'dictionary'), { alteringLineEndings: false }).trim().split('\n');
+        if (!parts.every(part => /^[0-9]+$/.test(part))) return true;
+        return parts.some(part => {
+            const key = 'ec.' + part;
+            const count = Number(shell.doShellScript(extract(key, 'array')));
+            if (!Number.isSafeInteger(count) || count < 2) return true;
+            for (let i = 0; i < count; i++) {
+                const body = shell.doShellScript(extract(key + '.' + i + '.t', 'data') +
+                    ' | /usr/bin/base64 -D | /usr/bin/xxd -p -u -c 256').replace(/\s/g, '');
+                if (messageText({ text: null, body }).includes(text)) return true;
+            }
+            return false;
+        });
+    } catch (_) {
+        return true; // An unreadable history cannot establish uniqueness.
+    }
+}
+
 function textMinuteIsUnique(chat, guid, text, minute) {
     const needle = sqlQuote(text);
     // AX has no date. Check all dates and directions, including captions and edits.
     const competitors = query(`
-        SELECT CASE WHEN m.date > 0 THEN m.date / 1000000000 + 978307200 END AS seconds
+        SELECT CASE WHEN m.date > 0 THEN m.date / 1000000000 + 978307200 END AS seconds,
+               COALESCE(instr(m.text, ${needle}) > 0 OR instr(m.attributedBody, CAST(${needle} AS BLOB)) > 0, 0) AS hasText,
+               hex(m.message_summary_info) AS summary
         FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
         WHERE j.chat_id = ${chat} AND m.guid COLLATE BINARY <> ${guid}
           AND COALESCE(m.associated_message_type, 0) = 0
-          AND (COALESCE(m.date_edited, 0) <> 0 OR instr(m.text, ${needle}) > 0
-               OR instr(m.attributedBody, CAST(${needle} AS BLOB)) > 0)`);
-    return !competitors.some(row => !row.seconds || clock(row.seconds) === minute);
+          AND (COALESCE(m.date_edited, 0) <> 0 OR hasText)`);
+    return !competitors.some(row => (!row.seconds || clock(row.seconds) === minute) &&
+        (row.hasText || archivedEditMayMatch(row.summary, text)));
 }
 
 function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
