@@ -67,11 +67,9 @@ function clock(seconds) {
     return ObjC.unwrap($.NSDateFormatter.localizedStringFromDateDateStyleTimeStyle(messageDate(seconds), 0, 1));
 }
 
-function resolveMedia(chat, guid, target, kind, caption, allowTimeDisambiguation) {
-    if (target.service !== 'iMessage' || !target.seconds) throw new Error('No usable media timestamp or sender direction');
-    const minute = clock(target.seconds);
+function mediaCompetitors(chat, guid, target, kind, minute) {
     // AX does not expose the attachment path or date. Check for collisions across the entire chat.
-    const competitors = query(`
+    return query(`
         SELECT DISTINCT CAST(m.ROWID AS TEXT) AS id, m.date / 1000000000 + 978307200 AS seconds, a.mime_type AS mime
         FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
         JOIN message_attachment_join ma ON ma.message_id = m.ROWID
@@ -84,20 +82,28 @@ function resolveMedia(chat, guid, target, kind, caption, allowTimeDisambiguation
           AND strftime('%M', m.date / 1000000000 + 978307200, 'unixepoch', 'localtime') =
               strftime('%M', ${target.seconds}, 'unixepoch', 'localtime')`)
         .filter(row => (!mediaKind(row.mime) || mediaKind(row.mime) === kind) && clock(row.seconds) === minute);
+}
+
+function resolveMedia(chat, guid, target, kind, caption, allowTimeDisambiguation) {
+    if (target.service !== 'iMessage' || !target.seconds) throw new Error('No usable media timestamp or sender direction');
+    const minute = clock(target.seconds);
+    const competitors = mediaCompetitors(chat, guid, target, kind, minute);
     let anchors = [];
     if (competitors.length) {
-        if (allowTimeDisambiguation) anchors = mediaAnchors(chat, target, caption, competitors);
-        if (!anchors.length) throw new Error('Media type and clock time match other balloons, and no unique adjacent text can identify the target');
+        if (allowTimeDisambiguation) anchors = mediaAnchors(chat, target, kind, caption, competitors);
+        if (!anchors.length) throw new Error('Media type and clock time match other balloons, and no unique adjacent balloon can identify the target');
     }
     return { ...target, kind, minute, anchors, part: 0 };
 }
 
-function mediaAnchors(chat, target, caption, competitors) {
+function mediaAnchors(chat, target, kind, caption, competitors) {
     const neighbor = (op, order) => query(`
-        SELECT CAST(m.ROWID AS TEXT) AS id, m.guid, m.is_from_me AS outgoing, m.text,
+        SELECT CAST(m.ROWID AS TEXT) AS id, CAST(m.date AS TEXT) AS date, m.guid, m.is_from_me AS outgoing, m.text,
                m.date / 1000000000 + 978307200 AS seconds, m.part_count AS parts,
+               m.handle_id AS handle,
                hex(m.attributedBody) AS body, count(a.ROWID) AS files, min(a.mime_type) AS mime,
                m.service IS 'iMessage' AND m.thread_originator_guid IS NULL AND m.balloon_bundle_id IS NULL
+                   AND j.filter_action = 0 AND j.filter_sub_action = 0
                    AND COALESCE(m.associated_message_type, 0) = 0 AND COALESCE(m.is_system_message, 0) = 0
                    AND COALESCE(m.item_type, 0) = 0 AND COALESCE(m.date_edited, 0) = 0
                    AND COALESCE(m.date_retracted, 0) = 0 AND NOT max(a.hide_attachment IS 1 OR a.is_sticker IS 1)
@@ -112,11 +118,11 @@ function mediaAnchors(chat, target, caption, competitors) {
     const before = neighbor('<', 'DESC');
     const after = neighbor('>', 'ASC');
     const anchors = [];
-    const add = (step, row, text, sameMessage = false) => {
+    const add = (step, row, text, sameMessage = false, witness = false) => {
         if (!text?.trim() || /[\x00\ufffc\ufffd]/.test(text) || !row.seconds || ![0, 1].includes(row.outgoing)) return;
         const minute = clock(row.seconds);
         if (textMinuteIsUnique(chat, sqlQuote(row.guid), text, minute)) {
-            anchors.push({ step, text, minute, outgoing: row.outgoing, sameMessage });
+            anchors.push({ step, text, minute, outgoing: row.outgoing, sameMessage, witness });
         }
     };
     // Do not distinguish consecutive lookalike media using just an anchor on the outside of the run.
@@ -128,6 +134,26 @@ function mediaAnchors(chat, target, caption, competitors) {
     if (!competitors.some(row => row.id === before?.id)) {
         if (caption) add(1, target, caption, true);
         else if (after?.eligible && !after.files && after.parts === 1) add(1, after, after.text);
+    }
+    if (anchors.length || caption || target.origin || !target.unfiltered || competitors.length !== 1) return anchors;
+
+    // A single outside anchor is not enough if a lookalike is adjacent. Require the lookalike
+    // itself to be present on the other side of the target, as a distinct AX control.
+    const standalone = row => row?.eligible && row.files === 1 && row.parts === 1 &&
+        mediaKind(row.mime) && messageText({ ...row, text: null }) === '\ufffc';
+    for (const [step, anchor, witness] of [[-1, before, after], [1, after, before]]) {
+        if (witness?.id !== competitors[0].id || !standalone(witness) || mediaKind(witness.mime) !== kind ||
+            witness.outgoing !== target.outgoing || witness.handle !== target.handle || witness.date === target.date ||
+            !anchor?.eligible || !anchor.seconds || ![0, 1].includes(anchor.outgoing) || anchor.date === target.date) continue;
+        if (standalone(anchor)) {
+            const anchorKind = mediaKind(anchor.mime);
+            const minute = clock(anchor.seconds);
+            if (!mediaCompetitors(chat, sqlQuote(anchor.guid), anchor, anchorKind, minute).length) {
+                anchors.push({ step, kind: anchorKind, minute, outgoing: anchor.outgoing, witness: true });
+            }
+        } else if (!anchor.files && anchor.parts === 1) {
+            add(step, anchor, messageText(anchor), false, true);
+        }
     }
     return anchors;
 }
@@ -188,6 +214,7 @@ function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
         SELECT c.guid AS chatGUID, c.chat_identifier AS identifier, c.service_name AS chatService,
                CAST(m.ROWID AS TEXT) AS id, CAST(m.date AS TEXT) AS date, m.guid,
                m.is_from_me AS outgoing, m.service, m.thread_originator_guid AS origin,
+               m.handle_id AS handle, j.filter_action = 0 AND j.filter_sub_action = 0 AS unfiltered,
                m.date / 1000000000 + 978307200 AS seconds, m.part_count AS parts,
                instr(m.attributedBody, ${calendarMarker}) > 0 AS calendarEvent,
                instr(m.attributedBody, ${mentionMarker}) > 0 AS mention,
@@ -430,11 +457,27 @@ function matchingSender(sender, outgoing) {
     return !!sender && (outgoing ? sender === 'Your iMessage' : !sender.startsWith('Your '));
 }
 
+function mediaControl(row, target) {
+    const description = value(row, 'AXDescription');
+    if (!description?.endsWith(', ' + target.minute)) return null;
+    const [sender, label] = description.split(', ');
+    if (label !== 'Includes ' + target.kind || !matchingSender(sender, target.outgoing)) return null;
+    const buttons = children(row).filter(el => role(el) === 'AXButton' && identifier(el) === 'Sticker');
+    if (buttons.length !== 1 || value(buttons[0], 'AXDescription') !== description) {
+        throw new Error('Cannot isolate the media button in the matching row');
+    }
+    return { sender, button: buttons[0] };
+}
+
 function mediaOwners(view, visible, target) {
     if (target.anchors.length && value(view, 'AXDescription') !== 'Messages') return [];
     const rows = target.anchors.length ? children(view).filter(row => !transcriptMarker(row)) : [];
     const anchors = target.anchors.flatMap(anchor => {
         const matches = rows.flatMap((row, index) => {
+            if (anchor.kind) {
+                const control = mediaControl(row, anchor);
+                return control ? [{ index, sender: control.sender }] : [];
+            }
             const description = value(row, 'AXDescription');
             if (!description?.endsWith(', ' + anchor.minute)) return [];
             const sender = description.split(', ')[0];
@@ -451,19 +494,26 @@ function mediaOwners(view, visible, target) {
         return matches.length === 1 ? [{ ...anchor, ...matches[0] }] : [];
     });
     return visible.flatMap(row => {
-        const description = value(row, 'AXDescription');
-        if (!description?.endsWith(', ' + target.minute)) return [];
-        const [sender, label] = description.split(', ');
-        if (label !== 'Includes ' + target.kind || !matchingSender(sender, target.outgoing)) return [];
+        const control = mediaControl(row, target);
+        if (!control) return [];
         if (target.anchors.length && (!anchors.length || !anchors.every(anchor => {
             const neighbor = rows[anchor.index - anchor.step];
-            return neighbor && $.CFEqual(neighbor, row) && (!anchor.sameMessage || anchor.sender === sender);
+            if (!neighbor || !$.CFEqual(neighbor, row) || (anchor.sameMessage && anchor.sender !== control.sender)) return false;
+            if (!anchor.witness) return true;
+            const witnessRow = rows[anchor.index - 2 * anchor.step];
+            if (!witnessRow) return false;
+            const witness = mediaControl(witnessRow, target);
+            if (!witness || witness.sender !== control.sender || $.CFEqual(witness.button, control.button)) return false;
+            // AX only exposes a slice of the transcript. Both lookalikes and their exact anchor
+            // must be present as adjoining on-screen rows, not inferred from a partial list.
+            const sequence = [rows[anchor.index], row, witnessRow];
+            if (anchor.step === 1) sequence.reverse();
+            const [, top, , height] = bounds(view);
+            const frames = sequence.map(bounds);
+            return frames.every(([, y, , h], index) => y < top + height && y + h > top &&
+                (!index || y > frames[index - 1][1]));
         }))) return [];
-        const buttons = children(row).filter(el => role(el) === 'AXButton' && identifier(el) === 'Sticker');
-        if (buttons.length !== 1 || value(buttons[0], 'AXDescription') !== description) {
-            throw new Error('Cannot isolate the media button in the matching row');
-        }
-        return buttons;
+        return [control.button];
     });
 }
 
@@ -632,9 +682,25 @@ function withTargetMenu(target, itemID, mode, useItem, prepare) {
     let owner = locate();
     if (!owner && mode === '--dry-run') {
         if (replyOpen()) throw new Error('Target balloon is not visible in the open reply thread. Close it in Messages and retry');
+        if (target.anchors?.length) throw new Error('Cannot verify the media and its adjacent balloons in the current view');
         throw new Error('Target balloon is not visible in the selected chat');
     }
 
+    const alignMedia = () => {
+        if (!target.anchors?.some(anchor => anchor.witness) || value(current.view, 'AXDescription') !== 'Messages') return;
+        // A page may clip the anchor or the other photo. Use lookalikes only to move the view.
+        const tried = [];
+        while (tried.length < 2) {
+            const candidate = visibleRows(current.view).map(row => mediaControl(row, target)?.button)
+                .find(button => button && !tried.some(other => $.CFEqual(button, other)) && hasAction(button, 'AXScrollToVisible'));
+            if (!candidate) return;
+            tried.push(candidate);
+            if ($.AXUIElementPerformAction(candidate, 'AXScrollToVisible') === 0) delay(0.35);
+            current = requireTranscript();
+            const found = locate();
+            if (found) return found;
+        }
+    };
     const search = (action, limit) => {
         let pages = 0;
         for (; !owner && pages < limit; pages++) {
@@ -651,10 +717,12 @@ function withTargetMenu(target, itemID, mode, useItem, prepare) {
             const next = visibleRows(current.view)[0];
             const nextFrame = next && attr(next, 'AXFrame');
             if (frame && nextFrame && $.CFEqual(first, next) && $.CFEqual(frame, nextFrame)) break;
+            owner = alignMedia();
         }
         return pages;
     };
     const searchPages = () => {
+        owner ||= alignMedia();
         // Check newer pages first, then retrace them to search older pages.
         const newerPages = search('AXScrollDownByPage', 10);
         search('AXScrollUpByPage', newerPages + 3);
@@ -672,7 +740,7 @@ function withTargetMenu(target, itemID, mode, useItem, prepare) {
         searchPages();
     }
     if (!owner) {
-        if (target.anchors?.length) throw new Error('Cannot match the media to adjacent text. Scroll to show both in Messages and retry');
+        if (target.anchors?.length) throw new Error('Cannot verify the media and its adjacent balloons. Scroll to show them in Messages and retry');
         throw new Error('Target balloon not found. Scroll to it in Messages and retry');
     }
 
