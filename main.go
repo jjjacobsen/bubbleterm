@@ -64,6 +64,7 @@ type messageDraft struct {
 	file     *draftFile
 	input    string
 	inputErr error
+	sendErr  error
 }
 
 func (d *messageDraft) insert(text string) {
@@ -640,6 +641,10 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		m.writing, m.actionErr = false, msg.err
 		m.sending, m.upload = nil, nil
 		if msg.err != nil {
+			if msg.draft != nil && errors.Is(msg.err, errSendOutcomeUnknown) {
+				msg.draft.sendErr = msg.err
+				return m.refresh()
+			}
 			return nil
 		}
 		if draft := msg.draft; draft != nil {
@@ -1143,6 +1148,10 @@ func (m *ui) finishDraftInput(msg *draftInput) {
 }
 
 func (m *ui) sendDraft(key draftKey, draft *messageDraft) tea.Cmd {
+	if draft.sendErr != nil {
+		m.actionErr = draft.sendErr
+		return nil
+	}
 	if draft.file != nil && key.guid != "" {
 		draft.inputErr = errReplyAttachment
 		return nil
@@ -1579,7 +1588,7 @@ func (m *ui) mainView() string {
 	}
 	title := "History"
 	if c := m.historyChat; c.ID != 0 {
-		title = chatName(c)
+		title = chatLabel(c, m.chats)
 		if c.Unread && m.sidebarWidth() == 0 {
 			title = "• " + title
 		}
@@ -1649,7 +1658,7 @@ func (m *ui) chatLine(row int) string {
 		return ""
 	}
 	c := m.chats[index]
-	name := chatName(c)
+	name := chatLabel(c, m.chats)
 	mark := chatMarker(index == selected, c.Unread)
 	if m.search != nil && m.focus == uiChats {
 		if label, ok := m.search.chatLabels[index]; ok {
@@ -1948,6 +1957,20 @@ func chatMarker(selected, unread bool) string {
 func pad(s string, width int) string {
 	s = ansi.Truncate(s, width, "")
 	return s + strings.Repeat(" ", width-ansi.StringWidth(s))
+}
+
+func chatLabel(c chat, chats []chat) string {
+	name := chatName(c)
+	if !slices.ContainsFunc(chats, func(other chat) bool { return other.ID != c.ID && chatName(other) == name }) {
+		return name
+	}
+	address := oneLine(c.Identifier)
+	if address == "" || slices.ContainsFunc(chats, func(other chat) bool {
+		return other.ID != c.ID && chatName(other) == name && oneLine(other.Identifier) == address
+	}) {
+		return fmt.Sprintf("%s · %d", name, c.ID)
+	}
+	return name + " · " + address
 }
 
 func chatName(c chat) string {

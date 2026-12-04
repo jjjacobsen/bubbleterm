@@ -59,7 +59,7 @@ func (m *ui) hiddenView() string {
 		case i < len(m.hidden.chats):
 			c := m.hidden.chats[i]
 			mark := chatMarker(i == index, m.unreadChats[c.ID])
-			name := chatName(c)
+			name := chatLabel(c, m.hidden.chats)
 			if m.search != nil {
 				if label, ok := m.search.chatLabels[i]; ok {
 					name = m.search.highlight(i, label, m.width-ansi.StringWidth(mark))

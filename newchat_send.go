@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-var errNewChatUncertain = errors.New("send outcome unknown. Check Messages before retrying")
-
 func (b backend) startChat(addresses []string, text string, hidden []chat) (chat, error) {
 	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\x00') {
 		return chat{}, errors.New("enter a non-empty text message without NUL bytes")
@@ -36,8 +34,7 @@ func (b backend) startChat(addresses []string, text string, hidden []chat) (chat
 		if chatIndex(hidden, target.ID) >= 0 {
 			return chat{}, errHiddenChat
 		}
-		_, err := b.newChatSend(fmt.Sprintf("send --chat-id %d", target.ID) + body)
-		return target, err
+		return target, b.send(target.ID, text)
 	}
 
 	var guid string
@@ -51,7 +48,7 @@ func (b backend) startChat(addresses []string, text string, hidden []chat) (chat
 	}
 	target, err = b.newChatReceipt(addresses, guid)
 	if err != nil {
-		return chat{}, fmt.Errorf("%w: %w", errNewChatUncertain, err)
+		return chat{}, fmt.Errorf("%w: %w", errSendOutcomeUnknown, err)
 	}
 	return target, nil
 }
@@ -63,7 +60,7 @@ func (b backend) newGroupSend(addresses []string, text string) (string, error) {
 	}
 	var out bytes.Buffer
 	if err := b.runTo("send first group message", command, &out, 45*time.Second); err != nil {
-		return "", fmt.Errorf("%w: %w", errNewChatUncertain, err)
+		return "", fmt.Errorf("%w: %w", errSendOutcomeUnknown, err)
 	}
 	var receipt struct {
 		Status string `json:"status"`
@@ -71,7 +68,7 @@ func (b backend) newGroupSend(addresses []string, text string) (string, error) {
 		Error  string `json:"error"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &receipt); err != nil {
-		return "", fmt.Errorf("%w: decode group send receipt: %w", errNewChatUncertain, err)
+		return "", fmt.Errorf("%w: decode group send receipt: %w", errSendOutcomeUnknown, err)
 	}
 	switch {
 	case receipt.Status == "sent" && receipt.GUID != "" && receipt.Error == "":
@@ -79,9 +76,9 @@ func (b backend) newGroupSend(addresses []string, text string) (string, error) {
 	case receipt.Status == "not_sent" && receipt.GUID == "" && receipt.Error != "":
 		return "", errors.New(receipt.Error)
 	case receipt.Status == "unknown" && receipt.Error != "":
-		return "", fmt.Errorf("%w: %s", errNewChatUncertain, receipt.Error)
+		return "", fmt.Errorf("%w: %s", errSendOutcomeUnknown, receipt.Error)
 	default:
-		return "", fmt.Errorf("%w: invalid group send receipt", errNewChatUncertain)
+		return "", fmt.Errorf("%w: invalid group send receipt", errSendOutcomeUnknown)
 	}
 }
 
@@ -89,7 +86,7 @@ func (b backend) newChatSend(command string) (string, error) {
 	var out bytes.Buffer
 	if err := b.runTo("send first message", imsg+command+" --json", &out, 45*time.Second); err != nil {
 		// The SSH channel or imsg can fail after Messages accepts the send.
-		return "", fmt.Errorf("%w: %w", errNewChatUncertain, err)
+		return "", fmt.Errorf("%w: %w", errSendOutcomeUnknown, err)
 	}
 	var receipt struct {
 		Status      string `json:"status"`
@@ -97,13 +94,13 @@ func (b backend) newChatSend(command string) (string, error) {
 		MessageGUID string `json:"messageGuid"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &receipt); err != nil {
-		return "", fmt.Errorf("%w: decode send receipt: %w", errNewChatUncertain, err)
+		return "", fmt.Errorf("%w: decode send receipt: %w", errSendOutcomeUnknown, err)
 	}
 	if receipt.MessageGUID != "" {
 		return receipt.MessageGUID, nil
 	}
 	if receipt.Status != "sent" || receipt.GUID == "" {
-		return "", fmt.Errorf("%w: no message ID in send receipt", errNewChatUncertain)
+		return "", fmt.Errorf("%w: no message ID in send receipt", errSendOutcomeUnknown)
 	}
 	return receipt.GUID, nil
 }

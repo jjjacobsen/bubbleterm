@@ -260,7 +260,7 @@ func (m *ui) finishNewChat(msg newChatStarted) tea.Cmd {
 	s := m.newChat
 	s.sending, m.writing = false, false
 	if msg.err != nil {
-		s.uncertain = errors.Is(msg.err, errNewChatUncertain)
+		s.uncertain = errors.Is(msg.err, errSendOutcomeUnknown)
 		s.err = msg.err
 		return nil
 	}

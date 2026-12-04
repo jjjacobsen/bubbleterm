@@ -272,10 +272,6 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
-func (b backend) send(id int, text string) error {
-	return b.run("send message", imsg+fmt.Sprintf("send --chat-id %d %s", id, shellQuote("--text="+text)))
-}
-
 func (b backend) react(id int, m message, kind string) error {
 	command := fmt.Sprintf(`exec "$HOME/.local/bin/bubbleterm-react" %d %s %s`, id, shellQuote(m.GUID), shellQuote(kind))
 	if m.SelectedAttachment != nil {

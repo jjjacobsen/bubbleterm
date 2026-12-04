@@ -141,7 +141,7 @@ func (m *ui) updateSearch() {
 func (m *ui) matchChats(pattern *regexp.Regexp, chats []chat) {
 	s := m.search
 	for i, c := range chats {
-		name := chatName(c)
+		name := chatLabel(c, chats)
 		for _, field := range []string{name, oneLine(c.Name), oneLine(c.Identifier), strconv.Itoa(c.ID)} {
 			matches := pattern.FindAllStringIndex(field, -1)
 			if len(matches) == 0 {
