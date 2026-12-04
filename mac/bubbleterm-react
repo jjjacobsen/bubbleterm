@@ -13,6 +13,7 @@ const shell = Application.currentApplication();
 shell.includeStandardAdditions = true;
 const bundle = 'com.apple.MobileSMS';
 const transcriptID = 'TranscriptCollectionView';
+const linkBalloon = 'com.apple.messages.URLBalloonProvider';
 const tapbacks = [
     ['love', 'heart'], ['like', 'thumbs_up'], ['dislike', 'thumbs_down'],
     ['laugh', 'ha_ha!'], ['emphasis', 'exclamation_mark'], ['question', 'question_mark'],
@@ -209,7 +210,62 @@ function textMinuteIsUnique(chat, guid, text, minute, exactTextView = false) {
     });
 }
 
-function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
+function resolveLink(chat, guid, target) {
+    if (target.service !== 'iMessage' || !target.unfiltered || target.parts !== 1 || !(target.seconds > 978307200)) {
+        throw new Error('Cannot isolate a single iMessage link preview');
+    }
+    const minute = clock(target.seconds);
+    // The AX link exposes a title and domain, not the original URL, date or message GUID.
+    const competitors = query(`
+        SELECT m.date / 1000000000 + 978307200 AS seconds
+        FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+        WHERE j.chat_id = ${chat} AND m.guid COLLATE BINARY <> ${guid} AND m.balloon_bundle_id IS NOT NULL
+          AND (m.is_from_me = ${target.outgoing} OR m.is_from_me IS NULL OR m.service IS NOT 'iMessage')
+          AND strftime('%M', m.date / 1000000000 + 978307200, 'unixepoch', 'localtime') =
+              strftime('%M', ${target.seconds}, 'unixepoch', 'localtime')`);
+    if (competitors.some(row => clock(row.seconds) === minute)) {
+        throw new Error('Another preview can match the sender and clock time of this link');
+    }
+
+    let labels;
+    try {
+        // Read only the stored title and host labels, without unarchiving objects or loading preview assets.
+        labels = JSON.parse(shell.doShellScript(`PATH=/opt/homebrew/bin:/usr/local/bin:$PATH uv --no-config --offline run --no-project --no-managed-python --no-python-downloads --python /usr/bin/python3 python - ${shellQuote(target.id)} <<'PY'
+import json, pathlib, plistlib, sqlite3, sys, urllib.parse
+
+path = (pathlib.Path.home() / 'Library/Messages/chat.db').as_uri()
+db = sqlite3.connect(path + '?mode=ro', uri=True)
+payload, = db.execute('SELECT payload_data FROM message WHERE ROWID = ?', (sys.argv[1],)).fetchone()
+archive = plistlib.loads(payload, fmt=plistlib.FMT_BINARY)
+objects = archive['$objects']
+
+def value(ref):
+    return objects[ref.data] if isinstance(ref, plistlib.UID) else ref
+
+root = value(archive['$top']['root'])
+metadata = value(root['richLinkMetadata'])
+hosts = set()
+for key in ('URL', 'originalURL'):
+    url = value(metadata.get(key))
+    if isinstance(url, dict):
+        url = value(url.get('NS.relative'))
+    if isinstance(url, str):
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme in ('http', 'https') and parsed.hostname:
+            hosts.add(parsed.hostname)
+            hosts.add(parsed.hostname.removeprefix('www.'))
+print(json.dumps({'title': value(metadata.get('title')), 'hosts': sorted(hosts)}))
+PY`, { alteringLineEndings: false }));
+    } catch (_) {
+        throw new Error('Cannot read the stored link preview labels');
+    }
+    if (typeof labels.title !== 'string' || !labels.title.trim() || !labels.hosts.length) {
+        throw new Error('The link preview has no usable title and domain');
+    }
+    return { ...target, link: { ...labels, minute }, part: 0 };
+}
+
+function resolveTarget(chat, guid, filename, reacting = false) {
     const rows = query(`
         SELECT c.guid AS chatGUID, c.chat_identifier AS identifier, c.service_name AS chatService,
                CAST(m.ROWID AS TEXT) AS id, CAST(m.date AS TEXT) AS date, m.guid,
@@ -218,7 +274,7 @@ function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
                m.date / 1000000000 + 978307200 AS seconds, m.part_count AS parts,
                instr(m.attributedBody, ${calendarMarker}) > 0 AS calendarEvent,
                instr(m.attributedBody, ${mentionMarker}) > 0 AS mention,
-               m.text, hex(m.attributedBody) AS body
+               m.text, hex(m.attributedBody) AS body, m.balloon_bundle_id AS balloon
         FROM chat c
         JOIN chat_message_join j ON j.chat_id = c.ROWID
         JOIN message m ON m.ROWID = j.message_id
@@ -228,11 +284,16 @@ function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
           AND (SELECT count(*) FROM chat_message_join WHERE message_id = m.ROWID) = 1
           AND COALESCE(m.associated_message_type, 0) = 0 AND COALESCE(m.is_system_message, 0) = 0
           AND COALESCE(m.date_edited, 0) = 0 AND COALESCE(m.date_retracted, 0) = 0
-          AND COALESCE(m.item_type, 0) = 0 AND m.balloon_bundle_id IS NULL`);
+          AND COALESCE(m.item_type, 0) = 0
+          AND (m.balloon_bundle_id IS NULL${reacting ? ' OR m.balloon_bundle_id = ' + sqlQuote(linkBalloon) : ''})`);
     if (rows.length !== 1) throw new Error('No unambiguous target in that chat');
     const target = rows[0];
     if (target.identifier.includes('\x00') || ![0, 1].includes(target.outgoing)) {
         throw new Error('The target has no usable chat identifier or sender direction');
+    }
+    if (target.balloon === linkBalloon) {
+        if (filename !== undefined) throw new Error('A link preview is not a photo or video attachment');
+        return resolveLink(chat, guid, target);
     }
     const files = query(`
         SELECT a.filename, a.mime_type AS mime, a.is_sticker AS sticker, a.hide_attachment AS hidden
@@ -255,7 +316,7 @@ function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
         if (!body.startsWith('\ufffc') || caption.includes('\ufffc') || target.parts !== (caption ? 2 : 1)) {
             throw new Error('Cannot identify the attachment and caption parts');
         }
-        if (filename !== undefined || !caption) return resolveMedia(chat, guid, target, mediaKind(file.mime), caption, allowTimeDisambiguation);
+        if (filename !== undefined || !caption) return resolveMedia(chat, guid, target, mediaKind(file.mime), caption, reacting);
         text = caption;
         part = 1;
     } else {
@@ -276,7 +337,7 @@ function resolveTarget(chat, guid, filename, allowTimeDisambiguation = false) {
         .filter(row => row.text === text || messageText({ ...row, text: null }).split('\ufffc').includes(text));
     let textMinute = null;
     if (duplicates.some(row => row.outgoing === target.outgoing)) {
-        if (!allowTimeDisambiguation || files.length || target.parts !== 1 || target.service !== 'iMessage' ||
+        if (!reacting || files.length || target.parts !== 1 || target.service !== 'iMessage' ||
             !(target.seconds > 978307200) || target.calendarEvent || target.mention) {
             throw new Error('Target text is not unique for that sender direction in this chat');
         }
@@ -408,24 +469,25 @@ function bounds(element) {
     return match.slice(1).map(Number);
 }
 
-function showCalendarMenu(owner, target, mode) {
+function showLinkMenu(owner, target, mode) {
     // A pointer event can mark a conversation as read, even when Messages is already active.
     if (mode === '--check' && query(`
         SELECT 1 FROM chat c JOIN chat_message_join j ON j.chat_id = c.ROWID
         JOIN message m ON m.ROWID = j.message_id
         WHERE c.guid COLLATE BINARY = ${sqlQuote(target.chatGUID)} AND m.is_read = 0 AND m.is_from_me = 0
           AND m.date > c.last_read_message_timestamp LIMIT 1`).length) {
-        throw new Error('Cannot check a calendar balloon menu without marking this chat as read');
+        throw new Error('Cannot check a link balloon menu without marking this chat as read');
     }
     requireEventAccess();
     ObjC.bindFunction('AXUIElementCreateSystemWide', ['id', []]);
     ObjC.bindFunction('AXUIElementCopyElementAtPosition', ['int', ['id', 'float', 'float', 'id*']]);
-    const [left, top, width] = bounds(owner);
-    // AXShowMenu opens the calendar menu. Right-click the balloon's top padding instead of the date text.
-    const x = left + width / 2, y = top + 4;
+    const [left, top, width, height] = bounds(owner);
+    // AXShowMenu does not open the Tapback menu on links. Hit the balloon padding, not its contents.
+    const x = left + (target.link ? (target.outgoing ? width - 4 : 4) : width / 2);
+    const y = top + (target.link ? height * 0.85 : 4);
     const hit = Ref();
     if ($.AXUIElementCopyElementAtPosition($.AXUIElementCreateSystemWide(), x, y, hit) !== 0 || !$.CFEqual(hit[0], owner)) {
-        throw new Error('Cannot verify the calendar balloon position. Scroll to show it in Messages and retry');
+        throw new Error('Cannot verify the link balloon position. Scroll to show it in Messages and retry');
     }
     const point = $.CGPointMake(x, y);
     for (const type of [$.kCGEventRightMouseDown, $.kCGEventRightMouseUp]) {
@@ -517,8 +579,26 @@ function mediaOwners(view, visible, target) {
     });
 }
 
+function linkOwners(view, visible, target) {
+    if (value(view, 'AXDescription') !== 'Messages') return [];
+    const { title, hosts, minute } = target.link;
+    return visible.flatMap(row => {
+        const description = value(row, 'AXDescription');
+        const separator = description?.indexOf(', ') ?? -1;
+        if (separator < 1 || !description.endsWith(', ' + minute) ||
+            !matchingSender(description.slice(0, separator), target.outgoing) ||
+            description.slice(separator + 2).startsWith('Reply Preview, ')) return [];
+        return children(row).filter(owner => {
+            if (role(owner) !== 'AXLink' || identifier(owner) !== 'Sticker' || value(owner, 'AXDescription') !== description) return false;
+            const labels = children(owner).filter(el => role(el) === 'AXGenericElement').map(el => value(el, 'AXDescription'));
+            return labels.length === 2 && labels[0] === title && hosts.includes(labels[1]);
+        });
+    });
+}
+
 function targetOwners(view, target) {
     const visible = visibleRows(view);
+    if (target.link) return linkOwners(view, visible, target);
     if (target.kind) return mediaOwners(view, visible, target);
     if (target.textMinute) {
         if (value(view, 'AXDescription') !== 'Messages') return [];
@@ -759,11 +839,11 @@ function withTargetMenu(target, itemID, mode, useItem, prepare) {
         }, 2);
         if (!owner || !hasAction(owner, 'AXShowMenu')) throw new Error('Cannot bring the verified media balloon into view');
     }
-    const calendarLink = target.calendarMinute && role(owner) === 'AXLink';
+    const link = (target.link || target.calendarMinute) && role(owner) === 'AXLink';
     return withMenuItem(app, window, owner, () => {
         const found = targetOwners(requireTranscript().view, target);
         if (found.length !== 1 || !$.CFEqual(found[0], owner)) throw new Error('The target balloon changed');
-    }, itemID, item => useItem(item, context), calendarLink ? () => showCalendarMenu(owner, target, mode) : null);
+    }, itemID, item => useItem(item, context), link ? () => showLinkMenu(owner, target, mode) : null);
 }
 
 function react(args) {
