@@ -2,159 +2,258 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
 
-var errSendOutcomeUnknown = errors.New("send outcome unknown. Check Messages before retrying")
+var errSendOutcomeUnknown = errors.New("send outcome unknown. Check Messages before sending again")
 
 const textSendTargetQuery = `
-SELECT c.guid, coalesce(c.chat_identifier, '') AS address, coalesce(c.account_id, '') AS account,
+SELECT c.chat_identifier AS address, c.account_id AS account, c.service_name AS service,
        (c.style = 43 OR instr(c.guid, ';+;') > 0) AS is_group,
        (SELECT json_group_array(h.id) FROM chat_handle_join j LEFT JOIN handle h ON h.ROWID = j.handle_id
         WHERE j.chat_id = c.ROWID) AS members,
-       (SELECT count(*) FROM chat other WHERE other.chat_identifier = c.chat_identifier COLLATE NOCASE) AS address_count,
        (SELECT coalesce(max(ROWID), 0) FROM message) AS watermark
-FROM chat c WHERE c.ROWID = %d AND c.guid <> ''`
+FROM chat c WHERE c.ROWID = %d AND c.guid COLLATE BINARY = %s`
 
-func (b backend) send(id int, text string) error {
+type textSendTarget struct {
+	Address, Account, Service, Members string
+	IsGroup                            int `json:"is_group"`
+	Watermark                          int64
+}
+
+func sqlText(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func (b backend) send(id int, guid, text string) error {
 	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\x00') {
 		return errors.New("enter a non-empty text message without NUL bytes")
 	}
-	out, err := b.read("resolve send target", queryMessagesDB+shellQuote(fmt.Sprintf(textSendTargetQuery, id)))
+	if guid == "" {
+		return errors.New("selected chat has no Messages GUID. Refresh the chat list")
+	}
+	out, err := b.read("resolve send target", queryMessagesDB+shellQuote(fmt.Sprintf(textSendTargetQuery, id, sqlText(guid))))
 	if err != nil {
 		return err
 	}
 	if len(out) == 0 {
-		return fmt.Errorf("chat %d has no Messages GUID", id)
+		return fmt.Errorf("chat %d no longer matches the selected Messages GUID", id)
 	}
-	var rows []struct {
-		GUID, Address, Account, Members string
-		IsGroup                         int `json:"is_group"`
-		AddressCount                    int `json:"address_count"`
-		Watermark                       int64
-	}
+	var rows []textSendTarget
 	if err := json.Unmarshal(out, &rows); err != nil {
 		return fmt.Errorf("decode send target: %w", err)
 	}
 	target := rows[0]
-	address, service := "", ""
-	if target.IsGroup == 0 {
-		var members []string
-		if err := json.Unmarshal([]byte(target.Members), &members); err != nil {
-			return fmt.Errorf("decode send target participants: %w", err)
-		}
-		parts := strings.Split(target.GUID, ";")
-		_, err := normalizeAddress(target.Address)
-		if err != nil || target.Account == "" || target.AddressCount != 1 || len(members) != 1 ||
-			members[0] != target.Address || len(parts) != 3 || parts[1] != "-" || parts[2] != target.Address {
-			return fmt.Errorf("chat %d has no unique account and participant", id)
-		}
-		service = strings.ToLower(parts[0])
-		if service != "any" && service != "imessage" && service != "sms" {
-			return fmt.Errorf("chat %d has an unsupported Messages service", id)
-		}
-		address = target.Address
+	var members []string
+	if err := json.Unmarshal([]byte(target.Members), &members); err != nil {
+		return fmt.Errorf("decode send target participants: %w", err)
+	}
+	addresses, err := recipientSet(members)
+	if err != nil || len(addresses) != len(members) || len(members) == 0 || target.Account == "" || target.Service == "" {
+		return fmt.Errorf("chat %d has no verifiable account or participants", id)
+	}
+	if target.IsGroup == 0 && (len(members) != 1 || members[0] != target.Address) {
+		return fmt.Errorf("chat %d has no exact direct participant", id)
 	}
 
-	// Do not give the neutral database GUID of a direct chat to Messages as a
-	// chat specifier. Bind the participant to the chat's account instead.
-	command := `exec /usr/bin/osascript -l AppleScript - ` + shellQuote(target.GUID) + " " +
-		shellQuote(target.Account) + " " + shellQuote(address) + " " + shellQuote(service) + " " + shellQuote(text) +
-		" <<'APPLESCRIPT'\n" + textSendAppleScript + "\nAPPLESCRIPT"
+	// Use the existing chat itself, not an address or a participant that can route elsewhere.
+	command := `exec /usr/bin/osascript -l AppleScript - ` + shellQuote(guid) + " " +
+		shellQuote(target.Account) + " " + shellQuote(target.Service) + " " + shellQuote(text)
+	for _, member := range members {
+		command += " " + shellQuote(member)
+	}
+	command += " <<'APPLESCRIPT'\n" + textSendAppleScript + "\nAPPLESCRIPT"
+
+	guard, err := b.reserveTextSend(guid, text)
+	if err != nil {
+		return err
+	}
 	var result bytes.Buffer
-	err = b.runTo("send message", command, &result, 45*time.Second)
+	callErr := b.runTo("send message", command, &result, 45*time.Second)
 	status := strings.TrimSpace(result.String())
-	if err == nil {
-		switch {
-		case strings.HasPrefix(status, "not_started "):
-			return fmt.Errorf("message not sent: %s", strings.TrimPrefix(status, "not_started "))
-		case status == "submitted":
-		case strings.HasPrefix(status, "unknown "):
-			err = errors.New(strings.TrimPrefix(status, "unknown "))
-		default:
-			err = errors.New("invalid Messages submission result")
+	if callErr == nil && strings.HasPrefix(status, "not_started ") {
+		return errors.Join(fmt.Errorf("message not sent: %s", strings.TrimPrefix(status, "not_started ")), releaseTextSend(guard))
+	}
+	if callErr == nil && status != "submitted" {
+		if strings.HasPrefix(status, "unknown ") {
+			callErr = errors.New(strings.TrimPrefix(status, "unknown "))
+		} else {
+			callErr = errors.New("invalid Messages submission result")
 		}
 	}
-	// An Apple event can report an error after dispatch. Observe its result,
-	// never submit again or accept a receipt from a different conversation.
-	if receiptErr := b.confirmTextSend(id, target.GUID, target.Watermark, text); receiptErr != nil {
-		return fmt.Errorf("%w: %w", errSendOutcomeUnknown, errors.Join(err, receiptErr))
+
+	receipt, receiptErr := b.confirmTextSend(id, guid, target, text)
+	if callErr == nil {
+		if receiptErr != nil {
+			return fmt.Errorf("%w: Messages acknowledged the send, but its local record could not be verified: %w", errSendOutcomeUnknown, receiptErr)
+		}
+		if err := releaseTextSend(guard); err != nil {
+			return fmt.Errorf("message confirmed, but could not clear the local retry block: %w", err)
+		}
+		return nil
+	}
+	// The Apple event has no message GUID. A phone can sync identical text, so
+	// an observed row cannot turn a lost or failed acknowledgment into success.
+	if receiptErr == nil {
+		state := "sent"
+		if receipt.Delivered != 0 {
+			state = "delivered"
+		}
+		receiptErr = fmt.Errorf("Messages shows a matching %s message in this chat (%s), but the sending device is unknown", state, receipt.MessageGUID)
+	}
+	return fmt.Errorf("%w: %w", errSendOutcomeUnknown, errors.Join(callErr, receiptErr))
+}
+
+// Reserve before dispatch. A lost SSH session or a restart must not permit the
+// same text to be sent again. Do not store the draft body.
+func (b backend) reserveTextSend(guid, text string) (string, error) {
+	dir, err := privateConfigDir()
+	if err != nil {
+		return "", err
+	}
+	key := sha256.Sum256([]byte(b.host + "\x00" + guid + "\x00" + text))
+	path := filepath.Join(dir, fmt.Sprintf("text-send-%x", key))
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return "", fmt.Errorf("%w: this text already has a pending send in the selected chat", errSendOutcomeUnknown)
+	}
+	if err != nil {
+		return "", fmt.Errorf("reserve send: %w", err)
+	}
+	return path, file.Close()
+}
+
+func releaseTextSend(path string) error {
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("clear local send reservation: %w", err)
 	}
 	return nil
 }
 
 const textSendReceiptQuery = `
-SELECT c.ROWID AS chat_id, c.guid, m.is_sent AS sent, m.is_finished AS finished, m.error
+SELECT c.ROWID AS chat_id, c.guid AS chat_guid, m.guid AS message_guid, m.account_guid AS account,
+       m.service, m.is_sent AS sent, m.is_finished AS finished, m.is_delivered AS delivered, m.error,
+       m.text, CASE WHEN m.text IS NULL THEN hex(m.attributedBody) END AS body
 FROM message m LEFT JOIN chat_message_join j ON j.message_id = m.ROWID LEFT JOIN chat c ON c.ROWID = j.chat_id
-WHERE m.ROWID > %d AND m.is_from_me = 1 AND m.text COLLATE BINARY = %s
+WHERE m.ROWID > %d AND m.is_from_me = 1
+  AND (m.text COLLATE BINARY = %[2]s OR (m.text IS NULL AND instr(m.attributedBody, CAST(%[2]s AS BLOB)) > 0))
   AND coalesce(m.associated_message_type, 0) = 0 AND coalesce(m.is_system_message, 0) = 0
+  AND coalesce(m.item_type, 0) = 0 AND coalesce(m.schedule_type, 0) = 0 AND coalesce(m.date_retracted, 0) = 0
   AND m.thread_originator_guid IS NULL AND coalesce(m.cache_has_attachments, 0) = 0
-LIMIT 2`
+  AND NOT EXISTS (SELECT 1 FROM message_attachment_join a WHERE a.message_id = m.ROWID)`
 
-func (b backend) confirmTextSend(id int, guid string, after int64, text string) error {
-	command := queryMessagesDB + shellQuote(fmt.Sprintf(textSendReceiptQuery, after, "'"+strings.ReplaceAll(text, "'", "''")+"'"))
+type textSendReceipt struct {
+	ChatID                           int    `json:"chat_id"`
+	ChatGUID                         string `json:"chat_guid"`
+	MessageGUID                      string `json:"message_guid"`
+	Account, Service, Body           string
+	Text                             *string
+	Sent, Finished, Delivered, Error int
+}
+
+// Match the length-prefixed NSString, not an arbitrary substring of its archive.
+var archivedTextStart = regexp.MustCompile(`^040B73747265616D7479706564(?:[0-9A-F]{2}){0,100}?8484084E53537472696E67019[45]84012B`)
+
+func (r textSendReceipt) matches(text string) bool {
+	if r.Text != nil {
+		return *r.Text == text
+	}
+	prefix := archivedTextStart.FindStringIndex(r.Body)
+	if prefix == nil {
+		return false
+	}
+	body, err := hex.DecodeString(r.Body[prefix[1]:])
+	if err != nil || len(body) == 0 {
+		return false
+	}
+	n, start := int(body[0]), 1
+	switch n {
+	case 0x81, 0x82:
+		start = 1 + (n-0x80)*2
+		if len(body) < start {
+			return false
+		}
+		n = 0
+		for i, b := range body[1:start] {
+			n |= int(b) << (8 * i)
+		}
+	default:
+		if n > 0x7f {
+			return false
+		}
+	}
+	return n == len(text) && len(body) > start+n && body[start+n] == 0x86 && string(body[start:start+n]) == text
+}
+
+func (b backend) confirmTextSend(id int, guid string, target textSendTarget, text string) (textSendReceipt, error) {
+	command := queryMessagesDB + shellQuote(fmt.Sprintf(textSendReceiptQuery, target.Watermark, sqlText(text)))
 	deadline := time.Now().Add(8 * time.Second)
 	for {
 		out, err := b.read("confirm outgoing message", command)
 		if err != nil {
-			return err
+			return textSendReceipt{}, err
 		}
 		if len(out) > 0 {
-			var rows []struct {
-				ChatID                int `json:"chat_id"`
-				GUID                  string
-				Sent, Finished, Error int
-			}
+			var rows []textSendReceipt
 			if err := json.Unmarshal(out, &rows); err != nil {
-				return fmt.Errorf("decode outgoing message: %w", err)
+				return textSendReceipt{}, fmt.Errorf("decode outgoing message: %w", err)
 			}
-			if len(rows) != 1 {
-				return errors.New("multiple new outgoing messages match the text")
-			}
-			row := rows[0]
-			if row.ChatID != 0 && (row.ChatID != id || row.GUID != guid) {
-				return errors.New("matching outgoing message is in a different chat")
-			}
-			if row.Error != 0 {
-				return fmt.Errorf("Messages reports send error %d", row.Error)
-			}
-			if row.ChatID == id && row.Sent != 0 && row.Finished != 0 {
-				return nil
+			rows = slices.DeleteFunc(rows, func(row textSendReceipt) bool { return !row.matches(text) })
+			switch len(rows) {
+			case 0:
+			case 1:
+				row := rows[0]
+				if row.ChatID != 0 && (row.ChatID != id || row.ChatGUID != guid) {
+					return textSendReceipt{}, errors.New("matching outgoing message is in a different chat")
+				}
+				if row.Error != 0 {
+					return textSendReceipt{}, fmt.Errorf("Messages reports send error %d", row.Error)
+				}
+				if row.ChatID == id && row.Sent == 1 && row.Finished == 1 {
+					if row.Account != target.Account || row.Service != target.Service || row.MessageGUID == "" {
+						return textSendReceipt{}, errors.New("matching outgoing message has no exact account and service")
+					}
+					return row, nil
+				}
+			default:
+				return textSendReceipt{}, errors.New("multiple new outgoing rows match the text")
 			}
 		}
 		if !time.Now().Before(deadline) {
-			return errors.New("no confirmed outgoing message in the selected chat")
+			return textSendReceipt{}, errors.New("no confirmed outgoing message in the selected chat")
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 }
 
 const textSendAppleScript = `on run argv
-	set {chatGUID, accountID, address, expectedService, bodyText} to argv
+	set {chatGUID, accountID, expectedService, bodyText} to items 1 thru 4 of argv
+	set expectedMembers to items 5 thru -1 of argv
 	set dispatched to false
 	try
 		tell application "Messages"
 			if not running then return "not_started Open Messages on the Mac first"
-			if address is "" then
-				set target to get chat id chatGUID
-				considering case
-					if id of target is not chatGUID then error "Messages did not resolve the exact chat"
-				end considering
-			else
-				set boundAccount to get account id accountID
-				set boundService to service type of boundAccount
-				if (expectedService is "imessage" and boundService is not iMessage) or (expectedService is "sms" and boundService is not SMS) then error "Messages account service does not match the chat GUID"
-				set participantID to accountID & ":" & address
-				set target to get participant id participantID of boundAccount
-				considering case
-					if id of account of target is not accountID or id of target is not participantID or handle of target is not address then error "Messages did not resolve the exact account and participant"
-				end considering
-			end if
-			if bodyText is "" then return "not_started Empty message"
+			set target to get chat id chatGUID
+			set targetAccount to account of target
+			set liveMembers to handle of every participant of target
+			considering case
+				if id of target is not chatGUID or id of targetAccount is not accountID then error "Messages did not resolve the exact chat and account"
+				if (service type of targetAccount as text) is not expectedService then error "Messages service does not match the selected chat"
+				if (count of liveMembers) is not (count of expectedMembers) then error "Messages participants do not match the selected chat"
+				repeat with member in expectedMembers
+					if liveMembers does not contain (contents of member) then error "Messages participants do not match the selected chat"
+				end repeat
+			end considering
 			set dispatched to true
 			send bodyText to target
 		end tell

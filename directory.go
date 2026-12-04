@@ -31,7 +31,7 @@ type directoryChat struct {
 // imsg chats only lists conversations with messages, even with a high limit.
 // Read the same chat and handle tables directly to include every conversation.
 const directoryChatsQuery = `
-SELECT c.ROWID AS id, coalesce(c.chat_identifier, '') AS identifier,
+SELECT c.ROWID AS id, c.guid, coalesce(c.chat_identifier, '') AS identifier,
        trim(coalesce(c.display_name, '')) AS display_name,
        (c.style = 43 OR instr(c.guid, ';+;') > 0
         OR instr(coalesce(c.chat_identifier, ''), ';+;') > 0) AS is_group,
@@ -66,6 +66,7 @@ func (b backend) directory() (directory, error) {
 	}
 	var rows []struct {
 		ID          int    `json:"id"`
+		GUID        string `json:"guid"`
 		Identifier  string `json:"identifier"`
 		DisplayName string `json:"display_name"`
 		IsGroup     int    `json:"is_group"`
@@ -82,7 +83,7 @@ func (b backend) directory() (directory, error) {
 	}
 	d := directory{chats: make([]directoryChat, 0, len(rows))}
 	for _, row := range rows {
-		c := chat{ID: row.ID, Identifier: row.Identifier, Name: row.DisplayName, IsGroup: row.IsGroup != 0}
+		c := chat{ID: row.ID, GUID: row.GUID, Identifier: row.Identifier, Name: row.DisplayName, IsGroup: row.IsGroup != 0}
 		named := c.Name != "" && c.Name != c.Identifier
 		if !named {
 			c.Name = c.Identifier

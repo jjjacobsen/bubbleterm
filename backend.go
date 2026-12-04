@@ -20,6 +20,7 @@ type backend struct{ host string }
 type chat struct {
 	LastMessageAt time.Time `json:"last_message_at"`
 	ID            int       `json:"id"`
+	GUID          string    `json:"guid,omitempty"`
 	Name          string    `json:"name"`
 	IsGroup       bool      `json:"is_group"`
 	Unread        bool      `json:"unread"`

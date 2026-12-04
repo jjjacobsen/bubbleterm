@@ -17,25 +17,32 @@ type chatStore struct {
 	chats []chat
 }
 
-func newChatStore(host, kind string) (*chatStore, error) {
+func privateConfigDir() (string, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	dir := filepath.Join(base, "bubbleterm")
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
+		return "", err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return nil, fmt.Errorf("chat store directory is not private: %s", dir)
+		return "", fmt.Errorf("BubbleTerm configuration directory is not private: %s", dir)
 	}
+	return dir, nil
+}
 
+func newChatStore(host, kind string) (*chatStore, error) {
+	dir, err := privateConfigDir()
+	if err != nil {
+		return nil, err
+	}
 	p := &chatStore{file: filepath.Join(dir, fmt.Sprintf("%s-%x.json", kind, sha256.Sum256([]byte(host))))}
-	info, err = os.Lstat(p.file)
+	info, err := os.Lstat(p.file)
 	if errors.Is(err, os.ErrNotExist) {
 		return p, nil
 	}

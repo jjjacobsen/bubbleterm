@@ -54,8 +54,9 @@ type chatViewed struct {
 }
 
 type draftKey struct {
-	chatID int
-	guid   string
+	chatID   int
+	chatGUID string
+	guid     string
 }
 
 type messageDraft struct {
@@ -641,8 +642,10 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		m.writing, m.actionErr = false, msg.err
 		m.sending, m.upload = nil, nil
 		if msg.err != nil {
-			if msg.draft != nil && errors.Is(msg.err, errSendOutcomeUnknown) {
+			if msg.draft != nil && errors.Is(msg.err, errSendUncertain) {
 				msg.draft.sendErr = msg.err
+			}
+			if errors.Is(msg.err, errSendOutcomeUnknown) || errors.Is(msg.err, errSendUncertain) {
 				return m.refresh()
 			}
 			return nil
@@ -966,6 +969,7 @@ func (r historyRow) sameItem(other historyRow) bool {
 }
 
 func (m *ui) startCompose(key draftKey, replyContext string) {
+	key.chatGUID = m.historyChat.GUID
 	m.focus, m.composeDraft, m.replyContext = uiCompose, key, replyContext
 	if m.drafts[key] == nil {
 		m.drafts[key] = &messageDraft{}
@@ -1176,7 +1180,7 @@ func (m *ui) sendDraft(key draftKey, draft *messageDraft) tea.Cmd {
 		if key.guid != "" {
 			return actionFinished{draft, key.chatID, m.b.reply(key.chatID, key.guid, text)}
 		}
-		return actionFinished{draft, key.chatID, m.b.send(key.chatID, text)}
+		return actionFinished{draft, key.chatID, m.b.send(key.chatID, key.chatGUID, text)}
 	}
 }
 
@@ -1827,7 +1831,7 @@ func (m *ui) composerLines(height int) []string {
 		inner -= 4 // reserve the two sides of the box and their padding
 	}
 	prefix, context := "> ", ""
-	key := draftKey{chatID: m.historyChat.ID}
+	key := draftKey{chatID: m.historyChat.ID, chatGUID: m.historyChat.GUID}
 	if m.focus == uiCompose {
 		key = m.composeDraft
 	}

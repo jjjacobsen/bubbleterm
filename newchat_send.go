@@ -34,7 +34,7 @@ func (b backend) startChat(addresses []string, text string, hidden []chat) (chat
 		if chatIndex(hidden, target.ID) >= 0 {
 			return chat{}, errHiddenChat
 		}
-		return target, b.send(target.ID, text)
+		return target, b.send(target.ID, target.GUID, text)
 	}
 
 	var guid string
