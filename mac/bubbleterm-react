@@ -119,18 +119,19 @@ function mediaAnchors(chat, target, kind, caption, competitors) {
     const before = neighbor('<', 'DESC');
     const after = neighbor('>', 'ASC');
     const anchors = [];
-    const add = (step, row, text, sameMessage = false, witness = false) => {
+    const add = (step, row, text, sameMessage = false, witnessStep = 0) => {
         if (!text?.trim() || /[\x00\ufffc\ufffd]/.test(text) || !row.seconds || ![0, 1].includes(row.outgoing)) return;
         const minute = clock(row.seconds);
         if (textMinuteIsUnique(chat, sqlQuote(row.guid), text, minute)) {
-            anchors.push({ step, text, minute, outgoing: row.outgoing, sameMessage, witness });
+            anchors.push({ step, text, minute, outgoing: row.outgoing, sameMessage, witnessStep });
         }
     };
+    const hasCaption = (row, captionFirst) => row.files === 1 && row.parts === 2 && mediaKind(row.mime) && row.text &&
+        messageText({ ...row, text: null }) === (captionFirst ? row.text + '\ufffc' : '\ufffc' + row.text);
     // Do not distinguish consecutive lookalike media using just an anchor on the outside of the run.
     if (before?.eligible && (caption || !competitors.some(row => row.id === after?.id))) {
         if (!before.files && before.parts === 1) add(-1, before, before.text);
-        if (before.files === 1 && before.parts === 2 && mediaKind(before.mime) && before.text &&
-            messageText({ ...before, text: null }) === '\ufffc' + before.text) add(-1, before, before.text);
+        if (hasCaption(before, false)) add(-1, before, before.text);
     }
     if (!competitors.some(row => row.id === before?.id)) {
         if (caption) add(1, target, caption, true);
@@ -143,17 +144,23 @@ function mediaAnchors(chat, target, kind, caption, competitors) {
     const standalone = row => row?.eligible && row.files === 1 && row.parts === 1 &&
         mediaKind(row.mime) && messageText({ ...row, text: null }) === '\ufffc';
     for (const [step, anchor, witness] of [[-1, before, after], [1, after, before]]) {
-        if (witness?.id !== competitors[0].id || !standalone(witness) || mediaKind(witness.mime) !== kind ||
-            witness.outgoing !== target.outgoing || witness.handle !== target.handle || witness.date === target.date ||
-            !anchor?.eligible || !anchor.seconds || ![0, 1].includes(anchor.outgoing) || anchor.date === target.date) continue;
+        if (witness?.id !== competitors[0].id || !witness.eligible || mediaKind(witness.mime) !== kind ||
+            witness.outgoing !== target.outgoing || witness.handle !== target.handle || witness.date === target.date) continue;
+        // The other photo can supply its own anchor when its caption is on the outside of the pair.
+        if (hasCaption(witness, step === 1)) {
+            add(-2 * step, witness, witness.text, true, -step);
+            continue;
+        }
+        if (!standalone(witness) || !anchor?.eligible || !anchor.seconds || ![0, 1].includes(anchor.outgoing) ||
+            anchor.date === target.date) continue;
         if (standalone(anchor)) {
             const anchorKind = mediaKind(anchor.mime);
             const minute = clock(anchor.seconds);
             if (!mediaCompetitors(chat, sqlQuote(anchor.guid), anchor, anchorKind, minute).length) {
-                anchors.push({ step, kind: anchorKind, minute, outgoing: anchor.outgoing, witness: true });
+                anchors.push({ step, kind: anchorKind, minute, outgoing: anchor.outgoing, witnessStep: -step });
             }
         } else if (!anchor.files && anchor.parts === 1) {
-            add(step, anchor, messageText(anchor), false, true);
+            add(step, anchor, messageText(anchor), false, -step);
         }
     }
     return anchors;
@@ -559,19 +566,19 @@ function mediaOwners(view, visible, target) {
         const control = mediaControl(row, target);
         if (!control) return [];
         if (target.anchors.length && (!anchors.length || !anchors.every(anchor => {
-            const neighbor = rows[anchor.index - anchor.step];
+            const index = anchor.index - anchor.step;
+            const neighbor = rows[index];
             if (!neighbor || !$.CFEqual(neighbor, row) || (anchor.sameMessage && anchor.sender !== control.sender)) return false;
-            if (!anchor.witness) return true;
-            const witnessRow = rows[anchor.index - 2 * anchor.step];
+            if (!anchor.witnessStep) return true;
+            const witnessIndex = index + anchor.witnessStep;
+            const witnessRow = rows[witnessIndex];
             if (!witnessRow) return false;
             const witness = mediaControl(witnessRow, target);
             if (!witness || witness.sender !== control.sender || $.CFEqual(witness.button, control.button)) return false;
             // AX only exposes a slice of the transcript. Both lookalikes and their exact anchor
             // must be present as adjoining on-screen rows, not inferred from a partial list.
-            const sequence = [rows[anchor.index], row, witnessRow];
-            if (anchor.step === 1) sequence.reverse();
             const [, top, , height] = bounds(view);
-            const frames = sequence.map(bounds);
+            const frames = [anchor.index, index, witnessIndex].sort((a, b) => a - b).map(i => bounds(rows[i]));
             return frames.every(([, y, , h], index) => y < top + height && y + h > top &&
                 (!index || y > frames[index - 1][1]));
         }))) return [];
@@ -760,14 +767,14 @@ function withTargetMenu(target, itemID, mode, useItem, prepare) {
     };
     const replyOpen = () => value(current.view, 'AXDescription') === 'Reply transcript';
     let owner = locate();
-    if (!owner && mode === '--dry-run') {
+    if (!owner && mode) {
         if (replyOpen()) throw new Error('Target balloon is not visible in the open reply thread. Close it in Messages and retry');
         if (target.anchors?.length) throw new Error('Cannot verify the media and its adjacent balloons in the current view');
         throw new Error('Target balloon is not visible in the selected chat');
     }
 
     const alignMedia = () => {
-        if (!target.anchors?.some(anchor => anchor.witness) || value(current.view, 'AXDescription') !== 'Messages') return;
+        if (!target.anchors?.some(anchor => anchor.witnessStep) || value(current.view, 'AXDescription') !== 'Messages') return;
         // A page may clip the anchor or the other photo. Use lookalikes only to move the view.
         const tried = [];
         while (tried.length < 2) {
@@ -830,6 +837,7 @@ function withTargetMenu(target, itemID, mode, useItem, prepare) {
     }
     if (mode === '--dry-run') return 'Target balloon found. No changes made in Messages.';
     if (target.kind && !mediaCenterVisible(current.view, owner)) {
+        if (mode) throw new Error('Scroll to show the verified media balloon before checking its menu');
         // Page scrolling can expose a sliver of a balloon without bringing its menu anchor into view.
         const status = $.AXUIElementPerformAction(owner, 'AXScrollToVisible');
         owner = status === 0 && waitFor(() => {
