@@ -170,7 +170,7 @@ func flashMatches(pattern *regexp.Regexp, text string, blocked *[26]bool) (spans
 }
 
 func (m *ui) matchVisibleHistory(pattern *regexp.Regexp, height int, blocked *[26]bool) {
-	width := m.historyWidth() - 2 // history marker uses two cells
+	width := m.historyBlockWidth() - historyMarkerWidth
 	if width <= 0 {
 		return
 	}

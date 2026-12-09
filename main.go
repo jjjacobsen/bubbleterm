@@ -15,6 +15,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/rivo/uniseg"
 )
 
 const (
@@ -157,11 +158,12 @@ type watchRetry struct{}
 type catchUp struct{}
 
 type historyRow struct {
-	messageIndex    int // -1 for a date label
-	attachmentIndex int // -1 for message text or links
-	linkNumber      int // 1-based, zero for non-link rows
-	photoRow        int // 1 through previewHeight for thumbnail rows
-	searchStart     int // byte offset in the unwrapped history search block
+	messageIndex    int  // -1 for a date label
+	attachmentIndex int  // -1 for message text or links
+	linkNumber      int  // 1-based, zero for non-link rows
+	photoRow        int  // 1 through previewHeight for thumbnail rows
+	searchStart     int  // byte offset in the unwrapped history search block
+	alignBlock      bool // align multiline outgoing text to the pane's shared column
 	text            string
 }
 
@@ -186,6 +188,7 @@ type ui struct {
 	directoryChat                   *chat  // keep a chat opened outside the recent list
 	restoredChats                   []chat // keep older unhidden chats available for this session
 	pinnedCount, chatIndex, chatTop int
+	chatScrolled, rowScrolled       bool // Wheel changes the viewport, not the selection.
 	hiddenIndex, hiddenTop          int
 	viewPending, viewing            int // chat IDs of a pending open and a running mark-read
 	sentReads                       []int
@@ -359,6 +362,7 @@ func (m *ui) openSelectedChat(markViewed bool) tea.Cmd {
 		m.clearHistory()
 	}
 	m.historyChat, m.focus = c, uiHistory
+	m.chatScrolled, m.rowScrolled = false, false
 	if markViewed {
 		m.requestViewChat()
 	}
@@ -377,6 +381,7 @@ func (m *ui) clearHistory() {
 	m.historyLimit, m.moreHistory = 0, false
 	m.historyLatestID, m.historyLatestAt = 0, time.Time{}
 	m.rowIndex, m.rowTop, m.historyErr, m.historyFailed = 0, 0, nil, false
+	m.rowScrolled = false
 	m.editor = nil
 }
 
@@ -399,6 +404,9 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.flash != nil {
 			m.flashKey(k)
+			if m.flash == nil && k.Type != tea.KeyEsc {
+				m.resumeSelection()
+			}
 			return m, nil
 		}
 		if !k.Paste && (key == "s" || key == "S") && m.search == nil && m.newChat == nil &&
@@ -431,6 +439,9 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	wasHidden := m.focus == uiHidden
 	var cmd tea.Cmd
 	if k, ok := msg.(tea.MouseMsg); ok {
+		if tea.MouseEvent(k).IsWheel() {
+			return m, m.wheel(k)
+		}
 		var handled bool
 		cmd, handled = m.click(k)
 		if !handled {
@@ -454,9 +465,61 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmd, view, m.loadPreviews(layout.historyHeight))
 }
 
+func (m *ui) mousePane(k tea.MouseMsg, layout paneLayout) (pane, row int, ok bool) {
+	row = k.Y
+	if layout.header {
+		row--
+	}
+	if k.X < 0 || k.X >= m.width || row < 0 || row >= layout.bodyHeight {
+		return 0, 0, false
+	}
+	sidebar := m.sidebarWidth()
+	if k.X < sidebar || (sidebar == 0 && m.focus == uiChats) {
+		return uiChats, row, true
+	}
+	if k.X < m.width-m.historyWidth() { // Pane divider.
+		return 0, 0, false
+	}
+	return uiHistory, row, true
+}
+
+func (m *ui) wheel(k tea.MouseMsg) tea.Cmd {
+	if k.Action != tea.MouseActionPress || k.Shift || k.Alt || k.Ctrl || m.focus == uiHidden ||
+		m.overlay != "" || m.newChat != nil || m.search != nil || m.flash != nil {
+		return nil
+	}
+	step := 1
+	switch k.Button {
+	case tea.MouseButtonWheelUp:
+		step = -1
+	case tea.MouseButtonWheelDown:
+	default:
+		return nil
+	}
+	layout := m.layout()
+	pane, row, ok := m.mousePane(k, layout)
+	if !ok {
+		return nil
+	}
+	if pane == uiChats {
+		height := layout.bodyHeight
+		top := clampTop(m.chatTop+step*min(3, height), height, m.chatRow(len(m.chats)-1)+1)
+		if top != m.chatTop {
+			m.chatTop, m.chatScrolled = top, true
+		}
+	} else if height := layout.historyHeight; row < height {
+		top := clampTop(m.rowTop+step*min(3, height), height, len(m.rows))
+		if top != m.rowTop {
+			m.rowTop, m.rowScrolled = top, true
+			return m.loadPreviews(height)
+		}
+	}
+	return nil
+}
+
 func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
 	if k.Action != tea.MouseActionPress || k.Button != tea.MouseButtonLeft || k.Shift || k.Alt || k.Ctrl ||
-		k.X < 0 || k.X >= m.width || k.Y < 0 || m.overlay != "" || m.newChat != nil || m.search != nil || m.flash != nil {
+		m.overlay != "" || m.newChat != nil || m.search != nil || m.flash != nil {
 		return nil, false
 	}
 	switch m.focus {
@@ -465,23 +528,16 @@ func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
 	}
 
 	layout := m.layout()
-	row := k.Y
-	if layout.header {
-		row--
-	}
-	if row < 0 || row >= layout.bodyHeight {
+	pane, row, ok := m.mousePane(k, layout)
+	if !ok {
 		return nil, false
 	}
-	sidebar := m.sidebarWidth()
-	if k.X < sidebar || (sidebar == 0 && m.focus == uiChats) {
+	if pane == uiChats {
 		index := m.chatIndexAt(m.chatTop + row)
 		if index >= 0 && index < len(m.chats) {
 			m.chatIndex = index
 			return m.openSelectedChat(true), true
 		}
-		return nil, false
-	}
-	if k.X < m.width-m.historyWidth() { // Pane divider.
 		return nil, false
 	}
 	if row >= layout.historyHeight {
@@ -493,7 +549,7 @@ func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
 	}
 	index := m.rowTop + row
 	if index < len(m.rows) && m.rows[index].messageIndex >= 0 {
-		m.rowIndex, m.focus = index, uiHistory
+		m.rowIndex, m.focus, m.rowScrolled = index, uiHistory, false
 		return nil, true
 	}
 	return nil, false
@@ -513,9 +569,13 @@ func (m *ui) followHistory(messages []message) bool {
 		// Use the session start, not the last poll: a message can be
 		// created before a refresh but synced to this Mac after it.
 		return !item.CreatedAt.Before(m.started) && m.search == nil && m.flash == nil && m.newChat == nil &&
-			(m.focus == uiHistory || (m.focus == uiChats && m.sidebarWidth() > 0))
+			!m.historyScrolledAway() && (m.focus == uiHistory || (m.focus == uiChats && m.sidebarWidth() > 0))
 	}
 	return false
+}
+
+func (m *ui) historyScrolledAway() bool {
+	return m.rowScrolled && m.rowTop+m.layout().historyHeight < len(m.rows)
 }
 
 func (m *ui) atLatestMessage() bool {
@@ -544,7 +604,7 @@ func (m *ui) maybeViewChat() tea.Cmd {
 		return nil
 	}
 	if m.focus != uiHistory || m.search != nil || m.flash != nil || m.terminalBlurred ||
-		m.historyChat.ID != id || !m.historyChat.Unread ||
+		m.historyChat.ID != id || !m.historyChat.Unread || m.historyScrolledAway() ||
 		(len(m.rows) > 0 && !m.atLatestMessage()) {
 		m.viewPending = 0
 		return nil
@@ -581,7 +641,7 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		return m.waitForAccent
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		m.setHistory(m.messages, m.rowIndex == len(m.rows)-1)
+		m.setHistory(m.messages, !m.rowScrolled && m.rowIndex == len(m.rows)-1)
 		if m.search != nil && m.focus == uiHistory {
 			m.updateSearch()
 		}
@@ -612,11 +672,14 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 				messages := msg.messages
 				follow := m.followHistory(messages)
 				// Keep the loaded prefix when newer arrivals shift the window while browsing.
-				if msg.more && m.rowIndex < len(m.rows)-1 {
+				if msg.more && (m.rowIndex < len(m.rows)-1 || m.historyScrolledAway()) {
 					overlap := slices.IndexFunc(m.messages, func(item message) bool { return item.ID == messages[0].ID })
 					if overlap > 0 {
 						messages = slices.Concat(m.messages[:overlap], messages)
 					}
+				}
+				if follow {
+					m.rowScrolled = false
 				}
 				m.setHistory(messages, follow)
 				if m.search != nil && m.focus == uiHistory {
@@ -676,6 +739,7 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 			return m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\n'}})
 		}
 		if m.focus == uiHistory && m.search == nil {
+			m.rowScrolled = false
 			return m.copy(m.selectedLink())
 		}
 	case watchChanged:
@@ -736,6 +800,9 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 		return m.newChatKey(k)
 	}
 	if m.search != nil {
+		if k.Type == tea.KeyEnter && m.search.active >= 0 {
+			m.resumeSelection()
+		}
 		return m.searchKey(k)
 	}
 	key := k.String()
@@ -765,6 +832,7 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 	}
 	id := c.ID
 	if (m.focus == uiChats || m.focus == uiHistory) && (key == "m" || key == "M") && !k.Paste {
+		m.resumeSelection()
 		if c.Unread && m.viewing == 0 {
 			m.viewPending, m.viewErr, m.actionErr = 0, nil, nil
 			return m.markRead(id, fmt.Sprintf("could not mark chat %d read", id))
@@ -798,6 +866,7 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 			m.startCompose(draftKey{chatID: id}, "")
 			return history
 		case "p", "P":
+			m.chatScrolled = false
 			if err := m.pins.toggle(m.chats[m.chatIndex]); err != nil {
 				m.actionErr = fmt.Errorf("toggle pin: %w", err)
 				return nil
@@ -806,12 +875,17 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 			m.reselectChats()
 		case "h":
 			if !k.Paste {
+				m.chatScrolled = false
 				m.toggleHidden(m.chats[m.chatIndex])
 			}
 		default:
 			m.moveChat(key)
 		}
 	case uiHistory:
+		switch key {
+		case "R", "e", "c", "C", "shift+enter", "enter", "r":
+			m.rowScrolled = false
+		}
 		switch key {
 		case "tab", "esc", "left":
 			m.focus = uiChats
@@ -988,7 +1062,19 @@ func (m *ui) rebuildChats() {
 	}
 }
 
+func isMoveKey(key string) bool {
+	switch key {
+	case "up", "k", "down", "j", "ctrl+u", "ctrl+d", "pgup", "pgdown", "home", "<", "end", ">":
+		return true
+	}
+	return false
+}
+
 func (m *ui) moveChat(key string) {
+	if !isMoveKey(key) {
+		return
+	}
+	m.chatScrolled = false
 	next := moveIndex(key, m.chatIndex, len(m.chats), m.layout().bodyHeight)
 	if next != m.chatIndex {
 		m.chatIndex, m.focus = next, uiChats
@@ -996,9 +1082,10 @@ func (m *ui) moveChat(key string) {
 }
 
 func (m *ui) moveHistory(key string) {
-	if len(m.rows) == 0 {
+	if len(m.rows) == 0 || !isMoveKey(key) {
 		return
 	}
+	m.rowScrolled = false
 	index := m.rowIndex
 	switch key {
 	case "up", "k", "down", "j":
@@ -1377,7 +1464,7 @@ func (m *ui) setHistory(messages []message, follow bool) {
 			}
 		}
 	}
-	width := max(1, m.historyWidth()-2)
+	width := max(1, m.historyBlockWidth()-historyMarkerWidth)
 	thumbnails := m.thumbnailSpace()
 	m.messages, m.rows = messages, m.rows[:0]
 	m.historySearch = m.historySearch[:0]
@@ -1400,7 +1487,7 @@ func (m *ui) setHistory(messages []message, follow bool) {
 		start := len(m.rows)
 		if item.Thread.GUID != "" {
 			label := threadLabel(item.Thread, byGUID[item.Thread.GUID])
-			m.rows = append(m.rows, historyRow{messageIndex: i, attachmentIndex: -1, text: "↳ " + label})
+			m.rows = append(m.rows, historyRow{messageIndex: i, attachmentIndex: -1, text: ansi.Truncate("↳ "+label, width, "")})
 		}
 		var sender, senderID string
 		if isGroup && !item.FromMe {
@@ -1433,7 +1520,7 @@ func (m *ui) setHistory(messages []message, follow bool) {
 			if sender != "" {
 				prefix += sender + ": "
 			}
-			m.appendHistoryText(i, prefix, text, width, searchable)
+			m.appendHistoryText(i, 0, prefix, text, width, searchable)
 			sender, reaction = "", ""
 		}
 		restore := !follow && item.ID == selectedID
@@ -1441,19 +1528,25 @@ func (m *ui) setHistory(messages []message, follow bool) {
 			selected = start + min(offset, max(0, len(m.rows)-start-1))
 		}
 		for j, link := range item.Links {
-			if restore && j+1 == old.linkNumber {
-				selected = len(m.rows)
-			}
 			prefix := reaction
 			if sender != "" {
 				prefix += sender + ": "
 			}
 			prefix += historyLinkLabel(j, len(item.Links)) + " "
-			text := prefix + link
-			row := len(m.rows)
-			m.rows = append(m.rows, historyRow{messageIndex: i, attachmentIndex: -1, linkNumber: j + 1, text: text})
-			m.historySearch = append(m.historySearch, historySearchBlock{text, len(prefix), row, row + 1})
+			first := len(m.rows)
+			m.appendHistoryText(i, j+1, prefix, link, width, true)
+			if restore && j+1 == old.linkNumber {
+				selected = first
+				for selected+1 < len(m.rows) && m.rows[selected+1].searchStart <= old.searchStart {
+					selected++
+				}
+			}
 			sender, reaction = "", ""
+		}
+		if item.FromMe && len(m.rows)-start > 1 {
+			for j := start; j < len(m.rows); j++ {
+				m.rows[j].alignBlock = true
+			}
 		}
 		photos, videos := 0, 0
 		for _, a := range item.Attachments {
@@ -1508,25 +1601,58 @@ func (m *ui) setHistory(messages []message, follow bool) {
 	}
 }
 
-func (m *ui) appendHistoryText(index int, prefix, text string, width int, searchable bool) {
+func (m *ui) appendHistoryText(index, linkNumber int, prefix, text string, width int, searchable bool) {
 	source := prefix + text
 	first, offset := len(m.rows), 0
-	for _, line := range strings.Split(ansi.Wrap(source, width, ""), "\n") {
-		// Wrapping can discard space at line boundaries. Locate each displayed fragment in order.
-		start := strings.Index(source[offset:], line)
-		if start >= 0 {
-			start += offset
-			offset = start + len(line)
+	for paragraph := range strings.SplitSeq(source, "\n") {
+		start := offset
+		offset += len(paragraph) + 1
+		for {
+			end := historyLineEnd(paragraph, width)
+			line := strings.TrimRightFunc(paragraph[:end], historyWrapSpace)
+			m.rows = append(m.rows, historyRow{messageIndex: index, attachmentIndex: -1, linkNumber: linkNumber, text: line, searchStart: start})
+			if end == len(paragraph) {
+				break
+			}
+			paragraph = paragraph[end:]
+			start += end
 		}
-		m.rows = append(m.rows, historyRow{messageIndex: index, attachmentIndex: -1, text: line, searchStart: start})
 	}
 	if searchable {
 		m.historySearch = append(m.historySearch, historySearchBlock{source, len(prefix), first, len(m.rows)})
 	}
 }
 
+func historyWrapSpace(r rune) bool {
+	return unicode.IsSpace(r) && r != '\u00a0' && r != '\u2007' && r != '\u202f'
+}
+
+func historyLineEnd(text string, width int) int {
+	end, split, cells, state := 0, 0, 0, -1
+	for rest := text; rest != ""; {
+		cluster, tail, boundary, next := uniseg.StepString(rest, state)
+		cells += boundary >> uniseg.ShiftWidth
+		// A space at a wrap boundary does not use a cell in the rendered row.
+		if cells > width && end > 0 && strings.TrimRightFunc(cluster, historyWrapSpace) != "" {
+			if split > 0 {
+				return split
+			}
+			return end // Split a long word at a grapheme boundary.
+		}
+		end = len(text) - len(tail)
+		switch boundary & uniseg.MaskLine {
+		case uniseg.LineCanBreak:
+			split = end
+		case uniseg.LineMustBreak:
+			return end
+		}
+		rest, state = tail, next
+	}
+	return end
+}
+
 func (m *ui) thumbnailSpace() bool {
-	return m.g.supported && m.historyWidth() >= previewWidth+2 && m.height >= previewHeight+4
+	return m.g.supported && m.historyWidth() >= previewWidth+historyMarkerWidth && m.height >= previewHeight+4
 }
 
 func (m *ui) loadPreviews(height int) tea.Cmd {
@@ -1583,6 +1709,13 @@ func (m *ui) historyWidth() int {
 	return m.width
 }
 
+const historyMarkerWidth = 2
+
+func (m *ui) historyBlockWidth() int {
+	width := m.historyWidth()
+	return min(width, max(historyMarkerWidth+2, width-width/3))
+}
+
 func (m *ui) chatRow(index int) int {
 	if m.pinnedCount == 0 {
 		return index
@@ -1616,23 +1749,40 @@ func (m *ui) scrollChats(top, index, height int) int {
 	return top
 }
 
+func (m *ui) resumeSelection() {
+	switch m.focus {
+	case uiChats:
+		m.chatScrolled = false
+	case uiHistory:
+		m.rowScrolled = false
+	}
+}
+
 func (m *ui) keepSelectionVisible(layout paneLayout) {
 	bodyHeight := max(1, layout.bodyHeight)
-	m.chatTop = m.scrollChats(m.chatTop, m.chatIndex, bodyHeight)
+	if m.chatScrolled {
+		m.chatTop = clampTop(m.chatTop, bodyHeight, m.chatRow(len(m.chats)-1)+1)
+	} else {
+		m.chatTop = m.scrollChats(m.chatTop, m.chatIndex, bodyHeight)
+	}
 	if m.focus == uiHidden {
 		m.hiddenTop = scrollTop(m.hiddenTop, m.hiddenIndex, bodyHeight, len(m.hidden.chats))
 	}
 	height := max(1, layout.historyHeight)
-	m.rowTop = scrollTop(m.rowTop, m.rowIndex, height, len(m.rows))
-	if len(m.rows) > 0 {
-		start := m.rowIndex - m.rows[m.rowIndex].photoRow
-		end := m.rowIndex
-		if height > previewHeight && start+1 < len(m.rows) && m.rows[start+1].photoRow == 1 {
-			end = start + previewHeight
-			m.rowTop = min(start, max(m.rowTop, end-height+1))
-		}
-		if start > 0 && m.rowTop == start && m.rows[start-1].messageIndex < 0 && end-start+2 <= height {
-			m.rowTop--
+	if m.rowScrolled {
+		m.rowTop = clampTop(m.rowTop, height, len(m.rows))
+	} else {
+		m.rowTop = scrollTop(m.rowTop, m.rowIndex, height, len(m.rows))
+		if len(m.rows) > 0 {
+			start := m.rowIndex - m.rows[m.rowIndex].photoRow
+			end := m.rowIndex
+			if height > previewHeight && start+1 < len(m.rows) && m.rows[start+1].photoRow == 1 {
+				end = start + previewHeight
+				m.rowTop = min(start, max(m.rowTop, end-height+1))
+			}
+			if start > 0 && m.rowTop == start && m.rows[start-1].messageIndex < 0 && end-start+2 <= height {
+				m.rowTop--
+			}
 		}
 	}
 	if m.search != nil {
@@ -1643,8 +1793,12 @@ func (m *ui) keepSelectionVisible(layout paneLayout) {
 	}
 }
 
+func clampTop(top, height, size int) int {
+	return min(max(0, top), max(0, size-height))
+}
+
 func scrollTop(top, index, height, size int) int {
-	return min(max(0, size-height), max(index-height+1, min(top, index)))
+	return clampTop(max(index-height+1, min(top, index)), height, size)
 }
 
 func (m *ui) View() string {
@@ -1776,19 +1930,26 @@ func (m *ui) historyLine(row int) string {
 		return strings.Repeat(" ", (width-ansi.StringWidth(label))/2) + "\x1b[2m" + label + "\x1b[22m"
 	}
 	current := m.rows[selectedRow]
-	selected := m.focus != uiChats && line.messageIndex == current.messageIndex && line.attachmentIndex == current.attachmentIndex && line.linkNumber == current.linkNumber
+	selected := m.focus != uiChats && line.sameItem(current)
 	msg := m.messages[line.messageIndex]
 	mark := m.flash.mark(flashTarget{uiHistory, index}, marker(selected))
+	if mark == "  " && (index == 0 || m.rows[index-1].messageIndex != line.messageIndex) {
+		mark = "\x1b[2m·\x1b[22m "
+	}
+	blockWidth := m.historyBlockWidth()
 	var content string
-	if m.search != nil && m.focus == uiHistory && width > len(mark) {
-		content = mark + m.search.highlight(index, line.text, width-len(mark))
+	if textWidth := blockWidth - ansi.StringWidth(mark); m.search != nil && m.focus == uiHistory && textWidth > 0 {
+		content = mark + m.search.highlight(index, line.text, textWidth)
 	} else {
-		content = ansi.Truncate(mark+line.text, width, "")
+		content = ansi.Truncate(mark+line.text, blockWidth, "")
 	}
 	cells := ansi.StringWidth(content)
+	if line.alignBlock {
+		cells = blockWidth
+	}
 	if line.photoRow > 0 {
-		// Count placeholder cells without changing the graphics escapes.
-		cells = 2 + previewWidth
+		// Keep fixed-size previews even when a text block would be narrower.
+		cells = historyMarkerWidth + previewWidth
 		a := msg.Attachments[line.attachmentIndex]
 		// Keep the layout but omit graphics placeholders behind overlays.
 		if p := m.previews[a.key()]; m.overlay == "" && p != nil && p.rows != nil {

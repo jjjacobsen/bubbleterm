@@ -31,6 +31,7 @@ Press `?` outside text input to see all controls. Press `Esc` or `?` to close he
 | Key | Action |
 |---|---|
 | `j` / `k`, `Enter`, `Esc` | Navigate, open, go back |
+| Mouse wheel | Scroll the chat list or message history under the pointer without changing focus or selection |
 | Left click | Open a chat, select a history item, or focus the composer |
 | `i`, then `Enter` | Compose and send. Shift+Enter adds a line |
 | `Ctrl+V` / `Ctrl+O` | Paste a screenshot or pick a photo or video while composing |
