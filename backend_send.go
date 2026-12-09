@@ -17,8 +17,12 @@ import (
 
 var errSendOutcomeUnknown = errors.New("send outcome unknown. Check Messages before sending again")
 
+// The primary chat label can lag transport changes, such as SMS to RCS.
 const textSendTargetQuery = `
-SELECT c.chat_identifier AS address, c.account_id AS account, c.service_name AS service,
+SELECT c.chat_identifier AS address, c.account_id AS account,
+       (SELECT group_concat(service) FROM (
+          SELECT c.service_name AS service UNION SELECT s.service FROM chat_service s WHERE s.chat = c.ROWID
+        ) WHERE service IN ('iMessage', 'SMS', 'RCS')) AS services,
        (c.style = 43 OR instr(c.guid, ';+;') > 0) AS is_group,
        (SELECT json_group_array(h.id) FROM chat_handle_join j LEFT JOIN handle h ON h.ROWID = j.handle_id
         WHERE j.chat_id = c.ROWID) AS members,
@@ -26,9 +30,13 @@ SELECT c.chat_identifier AS address, c.account_id AS account, c.service_name AS 
 FROM chat c WHERE c.ROWID = %d AND c.guid COLLATE BINARY = %s`
 
 type textSendTarget struct {
-	Address, Account, Service, Members string
-	IsGroup                            int `json:"is_group"`
-	Watermark                          int64
+	Address, Account, Services, Members string
+	IsGroup                             int `json:"is_group"`
+	Watermark                           int64
+}
+
+func (t textSendTarget) allowsService(service string) bool {
+	return slices.Contains(strings.Split(t.Services, ","), service)
 }
 
 func sqlText(value string) string {
@@ -59,7 +67,7 @@ func (b backend) send(id int, guid, text string) error {
 		return fmt.Errorf("decode send target participants: %w", err)
 	}
 	addresses, err := recipientSet(members)
-	if err != nil || len(addresses) != len(members) || len(members) == 0 || target.Account == "" || target.Service == "" {
+	if err != nil || len(addresses) != len(members) || len(members) == 0 || target.Account == "" || target.Services == "" {
 		return fmt.Errorf("chat %d has no verifiable account or participants", id)
 	}
 	if target.IsGroup == 0 && (len(members) != 1 || members[0] != target.Address) {
@@ -68,7 +76,7 @@ func (b backend) send(id int, guid, text string) error {
 
 	// Use the existing chat itself, not an address or a participant that can route elsewhere.
 	command := `exec /usr/bin/osascript -l AppleScript - ` + shellQuote(guid) + " " +
-		shellQuote(target.Account) + " " + shellQuote(target.Service) + " " + shellQuote(text)
+		shellQuote(target.Account) + " " + shellQuote(target.Services) + " " + shellQuote(text)
 	for _, member := range members {
 		command += " " + shellQuote(member)
 	}
@@ -81,18 +89,23 @@ func (b backend) send(id int, guid, text string) error {
 	var result bytes.Buffer
 	callErr := b.runTo("send message", command, &result, 45*time.Second)
 	status := strings.TrimSpace(result.String())
-	if callErr == nil && strings.HasPrefix(status, "not_started ") {
-		return errors.Join(fmt.Errorf("message not sent: %s", strings.TrimPrefix(status, "not_started ")), releaseTextSend(guard))
-	}
-	if callErr == nil && status != "submitted" {
-		if strings.HasPrefix(status, "unknown ") {
+	submittedService := ""
+	if callErr == nil {
+		switch {
+		case strings.HasPrefix(status, "not_started "):
+			return errors.Join(fmt.Errorf("message not sent: %s", strings.TrimPrefix(status, "not_started ")), releaseTextSend(guard))
+		case strings.HasPrefix(status, "unknown "):
 			callErr = errors.New(strings.TrimPrefix(status, "unknown "))
-		} else {
-			callErr = errors.New("invalid Messages submission result")
+		default:
+			if service, ok := strings.CutPrefix(status, "submitted "); ok && target.allowsService(service) {
+				submittedService = service
+			} else {
+				callErr = errors.New("invalid Messages submission result")
+			}
 		}
 	}
 
-	receipt, receiptErr := b.confirmTextSend(id, guid, target, text)
+	receipt, receiptErr := b.confirmTextSend(id, guid, target, submittedService, text)
 	if callErr == nil {
 		if receiptErr != nil {
 			return fmt.Errorf("%w: Messages acknowledged the send, but its local record could not be verified: %w", errSendOutcomeUnknown, receiptErr)
@@ -195,7 +208,7 @@ func (r textSendReceipt) matches(text string) bool {
 	return n == len(text) && len(body) > start+n && body[start+n] == 0x86 && string(body[start:start+n]) == text
 }
 
-func (b backend) confirmTextSend(id int, guid string, target textSendTarget, text string) (textSendReceipt, error) {
+func (b backend) confirmTextSend(id int, guid string, target textSendTarget, submittedService, text string) (textSendReceipt, error) {
 	command := queryMessagesDB + shellQuote(fmt.Sprintf(textSendReceiptQuery, target.Watermark, sqlText(text)))
 	deadline := time.Now().Add(8 * time.Second)
 	for {
@@ -220,7 +233,8 @@ func (b backend) confirmTextSend(id int, guid string, target textSendTarget, tex
 					return textSendReceipt{}, fmt.Errorf("Messages reports send error %d", row.Error)
 				}
 				if row.ChatID == id && row.Sent == 1 && row.Finished == 1 {
-					if row.Account != target.Account || row.Service != target.Service || row.MessageGUID == "" {
+					if row.Account != target.Account || !target.allowsService(row.Service) ||
+						(submittedService != "" && row.Service != submittedService) || row.MessageGUID == "" {
 						return textSendReceipt{}, errors.New("matching outgoing message has no exact account and service")
 					}
 					return row, nil
@@ -237,7 +251,10 @@ func (b backend) confirmTextSend(id int, guid string, target textSendTarget, tex
 }
 
 const textSendAppleScript = `on run argv
-	set {chatGUID, accountID, expectedService, bodyText} to items 1 thru 4 of argv
+	set {chatGUID, accountID, serviceList, bodyText} to items 1 thru 4 of argv
+	set AppleScript's text item delimiters to ","
+	set expectedServices to text items of serviceList
+	set AppleScript's text item delimiters to ""
 	set expectedMembers to items 5 thru -1 of argv
 	set dispatched to false
 	try
@@ -245,10 +262,11 @@ const textSendAppleScript = `on run argv
 			if not running then return "not_started Open Messages on the Mac first"
 			set target to get chat id chatGUID
 			set targetAccount to account of target
+			set liveService to service type of targetAccount as text
 			set liveMembers to handle of every participant of target
 			considering case
 				if id of target is not chatGUID or id of targetAccount is not accountID then error "Messages did not resolve the exact chat and account"
-				if (service type of targetAccount as text) is not expectedService then error "Messages service does not match the selected chat"
+				if expectedServices does not contain liveService then error "Messages service does not match the selected chat"
 				if (count of liveMembers) is not (count of expectedMembers) then error "Messages participants do not match the selected chat"
 				repeat with member in expectedMembers
 					if liveMembers does not contain (contents of member) then error "Messages participants do not match the selected chat"
@@ -257,7 +275,7 @@ const textSendAppleScript = `on run argv
 			set dispatched to true
 			send bodyText to target
 		end tell
-		return "submitted"
+		return "submitted " & liveService
 	on error detail number code
 		if dispatched then return "unknown " & code & ": " & detail
 		return "not_started " & code & ": " & detail
