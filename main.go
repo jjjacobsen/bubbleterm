@@ -753,6 +753,8 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		return tea.Batch(m.watch(), m.refresh())
 	case catchUp:
 		return tea.Batch(catchUpLater(), m.refresh())
+	case draftEdited:
+		m.finishDraftEdit(msg)
 	case *draftInput:
 		m.finishDraftInput(msg)
 	case uploadProgress:
@@ -1168,6 +1170,8 @@ func (m *ui) edit(k tea.KeyMsg) tea.Cmd {
 	}
 	editor := m.editor
 	switch k.Type {
+	case tea.KeyCtrlG:
+		return editInNeovim(&editor.draft)
 	case tea.KeyEsc, tea.KeyTab:
 		m.focus, m.editor, m.actionErr = uiHistory, nil, nil
 	case tea.KeyEnter:
@@ -1207,6 +1211,8 @@ func (m *ui) compose(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	switch k.Type {
+	case tea.KeyCtrlG:
+		return editInNeovim(draft)
 	case tea.KeyEnter:
 		return m.sendDraft(key, draft)
 	case tea.KeyCtrlV:
@@ -2046,7 +2052,7 @@ func (m *ui) footerKeys() string {
 		}
 		return keys + "  R Reply  r React"
 	case uiCompose:
-		keys := "Enter Send  Esc Back  Shift+Enter New Line  Ctrl+V Paste"
+		keys := "Enter Send  Esc Back  Ctrl+G Neovim  Shift+Enter New Line  Ctrl+V Paste"
 		if m.composeDraft.guid == "" {
 			keys += "  Ctrl+O Attach"
 		}

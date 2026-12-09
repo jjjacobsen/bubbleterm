@@ -60,6 +60,7 @@ COMPOSE, REPLY, AND EDIT
 Enter  Send message or save edit
 Shift+Enter  Insert a new line
 Esc or Tab  Leave draft or cancel edit
+Ctrl+G  Edit draft in Neovim, including the first message in a new chat
 Ctrl+V  Paste text or a photo while composing
 Ctrl+O  Attach a photo or video to a new message
 Ctrl+X  Remove attachment

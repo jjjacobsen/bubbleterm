@@ -87,6 +87,8 @@ func (m *ui) newChatKey(k tea.KeyMsg) tea.Cmd {
 	}
 	if s.composing {
 		switch k.Type {
+		case tea.KeyCtrlG:
+			return editInNeovim(&s.draft)
 		case tea.KeyEnter:
 			return m.sendFirstMessage()
 		case tea.KeyTab:
