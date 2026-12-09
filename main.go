@@ -196,6 +196,7 @@ type ui struct {
 	historySearch                   []historySearchBlock
 	rowIndex, rowTop                int
 	search                          *paneSearch
+	flash                           *flashSearch
 	newChat                         *newChatModal
 	overlay, lastError              string
 	overlayTop                      int
@@ -396,6 +397,15 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.overlay, m.overlayTop = "Error details\n↑/↓ or k/j  Scroll   Esc  Close\n\n"+m.lastError, 0
 			return m, nil
 		}
+		if m.flash != nil {
+			m.flashKey(k)
+			return m, nil
+		}
+		if !k.Paste && (key == "s" || key == "S") && m.search == nil && m.newChat == nil &&
+			(m.focus == uiChats || m.focus == uiHistory) {
+			m.flash = &flashSearch{labels: make(map[flashTarget]string)}
+			return m, nil
+		}
 		if key == "esc" && m.search == nil && m.height >= 2 {
 			if _, err := m.footerError(); err != nil {
 				*err = nil
@@ -414,7 +424,7 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case shiftEnterMsg:
-		if m.overlay != "" {
+		if m.overlay != "" || m.flash != nil {
 			return m, nil
 		}
 	}
@@ -426,6 +436,9 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	layout := m.layout()
 	m.keepSelectionVisible(layout)
+	if m.flash != nil {
+		m.updateFlash(layout)
+	}
 	if wasHidden || m.focus == uiHidden {
 		return m, tea.Batch(cmd, view)
 	}
@@ -445,7 +458,7 @@ func (m *ui) followHistory(messages []message) bool {
 		m.historyLatestID, m.historyLatestAt = item.ID, item.CreatedAt
 		// Use the session start, not the last poll: a message can be
 		// created before a refresh but synced to this Mac after it.
-		return !item.CreatedAt.Before(m.started) && m.search == nil && m.newChat == nil &&
+		return !item.CreatedAt.Before(m.started) && m.search == nil && m.flash == nil && m.newChat == nil &&
 			(m.focus == uiHistory || (m.focus == uiChats && m.sidebarWidth() > 0))
 	}
 	return false
@@ -476,7 +489,7 @@ func (m *ui) maybeViewChat() tea.Cmd {
 	if id == 0 {
 		return nil
 	}
-	if m.focus != uiHistory || m.search != nil || m.terminalBlurred ||
+	if m.focus != uiHistory || m.search != nil || m.flash != nil || m.terminalBlurred ||
 		m.historyChat.ID != id || !m.historyChat.Unread ||
 		(len(m.rows) > 0 && !m.atLatestMessage()) {
 		m.viewPending = 0
@@ -1526,6 +1539,20 @@ func (m *ui) chatRow(index int) int {
 	return index + 2
 }
 
+func (m *ui) chatIndexAt(row int) int {
+	if m.pinnedCount == 0 {
+		return row
+	}
+	switch {
+	case row == 0 || row == m.pinnedCount+1:
+		return -1
+	case row <= m.pinnedCount:
+		return row - 1
+	default:
+		return row - 2
+	}
+}
+
 func (m *ui) scrollChats(top, index, height int) int {
 	row := m.chatRow(index)
 	top = scrollTop(top, row, height, m.chatRow(len(m.chats)-1)+1)
@@ -1645,18 +1672,15 @@ func (m *ui) chatLine(row int) string {
 	if m.focus == uiChats {
 		selected, top = m.searchSelection(selected, top)
 	}
-	index := top + row
-	if m.pinnedCount > 0 {
-		if index == 0 {
+	index := m.chatIndexAt(top + row)
+	if index < 0 {
+		if top+row == 0 {
 			return "\x1b[2mPinned\x1b[22m"
 		}
-		index--
-		if index == m.pinnedCount && index < len(m.chats) {
+		if m.pinnedCount < len(m.chats) {
 			return "\x1b[2mRecent\x1b[22m"
 		}
-		if index > m.pinnedCount {
-			index--
-		}
+		return ""
 	}
 	if index >= len(m.chats) {
 		return ""
@@ -1673,7 +1697,7 @@ func (m *ui) chatLine(row int) string {
 			name = m.search.highlight(index, label, width-ansi.StringWidth(mark))
 		}
 	}
-	return mark + name
+	return m.flash.mark(flashTarget{uiChats, index}, mark) + name
 }
 
 func (m *ui) historyLine(row int) string {
@@ -1700,7 +1724,7 @@ func (m *ui) historyLine(row int) string {
 	current := m.rows[selectedRow]
 	selected := m.focus != uiChats && line.messageIndex == current.messageIndex && line.attachmentIndex == current.attachmentIndex && line.linkNumber == current.linkNumber
 	msg := m.messages[line.messageIndex]
-	mark := marker(selected)
+	mark := m.flash.mark(flashTarget{uiHistory, index}, marker(selected))
 	var content string
 	if m.search != nil && m.focus == uiHistory && width > len(mark) {
 		content = mark + m.search.highlight(index, line.text, width-len(mark))
@@ -1747,6 +1771,9 @@ func (m *ui) hasComposer() bool {
 }
 
 func (m *ui) footer() string {
+	if m.flash != nil {
+		return m.flash.prompt(m.width)
+	}
 	if m.search != nil {
 		return ansi.Truncate(m.search.prompt(m.width), m.width, "")
 	}
@@ -1774,14 +1801,14 @@ func (m *ui) footerKeys() string {
 	}
 	switch m.focus {
 	case uiChats:
-		return "? Help  Enter Open  / Search  i Compose  n New  m Read  p Pin  h Hide  H Hidden"
+		return "? Help  Enter Open  / Search  s Flash  i Compose  n New  m Read  p Pin  h Hide  H Hidden"
 	case uiHidden:
 		if len(m.hidden.chats) > 0 {
 			return "? Help  Esc Back  h Unhide  / Search"
 		}
 		return "? Help  Esc Back"
 	case uiHistory:
-		keys := "? Help  i Compose  / Search  Esc Chats"
+		keys := "? Help  i Compose  / Search  s Flash  Esc Chats"
 		a, link := m.selectedAttachment(), m.selectedLink()
 		switch {
 		case a.isPhoto():

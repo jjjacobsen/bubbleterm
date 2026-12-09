@@ -65,6 +65,9 @@ SEARCH
 /  Search chats, hidden chats, or loaded history
 Ctrl+J/Ctrl+K  Select next/previous match
 Enter  Jump to match (chat list: select without opening)
+s/S  Search visible chat names and history without scrolling
+Type a query. Type a displayed label to jump
+Chat labels select without opening the chat
 Esc  Cancel search
 
 NEW CHAT
