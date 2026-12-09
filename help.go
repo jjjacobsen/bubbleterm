@@ -22,6 +22,8 @@ NAVIGATION (CHATS, HIDDEN CHATS, HISTORY, HELP)
 PgUp/PgDn  Move one page
 Ctrl+U/Ctrl+D  Move half a page
 Home/End or </>  Move to first/last
+Left click a chat to open it, a history item to select it,
+or the composer to type
 
 CHATS
 Enter, Tab, or →  Open history

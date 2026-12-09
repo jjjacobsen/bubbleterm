@@ -251,7 +251,7 @@ func runUI(b *backend) error {
 	}()
 	m.accents = make(chan themeAccent)
 	go watchAccent(done, m.accents)
-	_, err = tea.NewProgram(m, tea.WithAltScreen(), tea.WithReportFocus(), tea.WithFilter(func(_ tea.Model, msg tea.Msg) tea.Msg {
+	_, err = tea.NewProgram(m, tea.WithAltScreen(), tea.WithReportFocus(), tea.WithMouseCellMotion(), tea.WithFilter(func(_ tea.Model, msg tea.Msg) tea.Msg {
 		switch msg.(type) {
 		case tea.QuitMsg, tea.InterruptMsg:
 			g.close()
@@ -429,7 +429,16 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	wasHidden := m.focus == uiHidden
-	cmd := m.update(msg)
+	var cmd tea.Cmd
+	if k, ok := msg.(tea.MouseMsg); ok {
+		var handled bool
+		cmd, handled = m.click(k)
+		if !handled {
+			return m, nil
+		}
+	} else {
+		cmd = m.update(msg)
+	}
 	view := m.maybeViewChat()
 	if prefix, err := m.footerError(); err != nil {
 		m.lastError = prefix + cleanText((*err).Error())
@@ -443,6 +452,51 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmd, view)
 	}
 	return m, tea.Batch(cmd, view, m.loadPreviews(layout.historyHeight))
+}
+
+func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
+	if k.Action != tea.MouseActionPress || k.Button != tea.MouseButtonLeft || k.Shift || k.Alt || k.Ctrl ||
+		k.X < 0 || k.X >= m.width || k.Y < 0 || m.overlay != "" || m.newChat != nil || m.search != nil || m.flash != nil {
+		return nil, false
+	}
+	switch m.focus {
+	case uiHidden, uiReact, uiEdit:
+		return nil, false
+	}
+
+	layout := m.layout()
+	row := k.Y
+	if layout.header {
+		row--
+	}
+	if row < 0 || row >= layout.bodyHeight {
+		return nil, false
+	}
+	sidebar := m.sidebarWidth()
+	if k.X < sidebar || (sidebar == 0 && m.focus == uiChats) {
+		index := m.chatIndexAt(m.chatTop + row)
+		if index >= 0 && index < len(m.chats) {
+			m.chatIndex = index
+			return m.openSelectedChat(true), true
+		}
+		return nil, false
+	}
+	if k.X < m.width-m.historyWidth() { // Pane divider.
+		return nil, false
+	}
+	if row >= layout.historyHeight {
+		if m.focus == uiCompose {
+			return nil, false
+		}
+		m.startCompose(draftKey{chatID: m.historyChat.ID}, "")
+		return nil, true
+	}
+	index := m.rowTop + row
+	if index < len(m.rows) && m.rows[index].messageIndex >= 0 {
+		m.rowIndex, m.focus = index, uiHistory
+		return nil, true
+	}
+	return nil, false
 }
 
 func (m *ui) followHistory(messages []message) bool {
