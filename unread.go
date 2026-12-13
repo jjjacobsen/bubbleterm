@@ -71,8 +71,8 @@ for n in 0 1 2 3 4 5; do
   [ "$n" = 0 ] || /bin/sleep 1
   state=$(/usr/bin/sqlite3 -batch -bail -readonly -init /dev/null "$HOME/Library/Messages/chat.db" ` + shellQuote(check) + `) || exit 1
   [ "$state" = 0 ] && exit 0
-  [ "${failed:-0}" = 0 ] || exit 1
 done
+[ "${failed:-0}" = 0 ] || exit 1
 echo 'Messages still reports this chat as unread after Mark as Read.' >&2
 exit 1`
 	return b.run("mark chat read", "/bin/sh -c "+shellQuote(command))
@@ -120,73 +120,91 @@ function sidebars(root, depth) {
     });
 }
 
-function targetRow(sidebar, guid) {
-    const matches = id => id === 'pinned-' + guid || id === 'list-' + guid;
-    const rows = children(sidebar);
-    const exact = rows.filter(row => matches(identifier(row)));
-    if (exact.length > 1) throw new Error('More than one Messages sidebar row matches this chat');
-    if (exact.length === 1) return exact[0];
-
-    // Some versions expose the GUID only in Messages' selection preference.
-    // Use it only with a single live, selected sidebar row that has no AX ID.
-    const shell = Application.currentApplication();
-    shell.includeStandardAdditions = true;
+function selectedRow(window, matches) {
+    const found = sidebars(window, 6);
+    if (found.length !== 1) return null;
+    const sidebar = found[0];
     const selected = value(sidebar, 'AXSelectedChildren') || [];
-    if (selected.length === 1 && !identifier(selected[0]) && value(selected[0], 'AXSelected') &&
-        rows.some(row => $.CFEqual(row, selected[0])) && matches(shell.doShellScript(
-            '/usr/bin/defaults read com.apple.MobileSMS CKLastSelectedItemIdentifier 2>/dev/null || true'))) {
-        return selected[0];
-    }
-    throw new Error('Cannot identify this chat in the Messages sidebar. Select it on the Mac and retry');
+    if (selected.length !== 1 || !value(selected[0], 'AXSelected')) return null;
+    const row = selected[0];
+    const rows = children(sidebar);
+    const exact = rows.filter(el => matches(identifier(el)));
+    if (exact.length) return exact.length === 1 && $.CFEqual(exact[0], row) ? row : null;
+    // Pinned rows can omit AXIdentifier. Require a live selection here and
+    // the exact Messages selection preference before using the menu command.
+    return !identifier(row) && rows.some(el => $.CFEqual(el, row)) ? row : null;
+}
+
+function readCommand(app) {
+    const bar = value(app, 'AXMenuBar');
+    if (!bar) return null;
+    const menus = children(bar).filter(el => identifier(el) === 'com.messages.conversationsmenu');
+    if (menus.length !== 1) return null;
+    const items = children(menus[0]).filter(el => value(el, 'AXRole') === 'AXMenu').flatMap(children);
+    const commands = items.filter(el => value(el, 'AXRole') === 'AXMenuItem' && identifier(el) === 'mark_as_read');
+    if (commands.length !== 1 || !value(commands[0], 'AXEnabled')) return null;
+    const actions = Ref();
+    const status = $.AXUIElementCopyActionNames(commands[0], actions);
+    if (status !== 0) throw new Error('Cannot read Messages menu actions (AX error ' + status + ')');
+    return ObjC.deepUnwrap(actions[0]).includes('AXPress') ? commands[0] : null;
 }
 
 function run(args) {
     requireConsole();
     if (!$.AXIsProcessTrusted()) throw new Error('Grant Accessibility access on the Mac to the SSH process');
-    const selected = $.NSUserDefaults.alloc.initWithSuiteName('com.apple.MobileSMS').stringForKey('CKLastSelectedItemIdentifier');
-    const current = selected && ObjC.unwrap(selected);
-    if (args[1] && args[1] !== '--dry-run' && !['list-' + args[0], 'pinned-' + args[0]].includes(current)) {
-        const url = $.NSURL.URLWithString('sms://open?groupid=' + encodeURIComponent(args[1]));
-        if (!$.NSWorkspace.sharedWorkspace.openURL(url)) throw new Error('Cannot open the selected Messages chat');
-        delay(0.5);
+    const dryRun = args[1] === '--dry-run';
+    const matches = id => id === 'pinned-' + args[0] || id === 'list-' + args[0];
+    const shell = Application.currentApplication();
+    shell.includeStandardAdditions = true;
+    const selected = () => matches(shell.doShellScript(
+        '/usr/bin/defaults read com.apple.MobileSMS CKLastSelectedItemIdentifier 2>/dev/null || true'));
+    if (!dryRun && !selected()) {
+        if (!args[1]) throw new Error('Select this chat in Messages on the Mac and retry');
+        shell.doShellScript('/usr/bin/open -b com.apple.MobileSMS "sms://open?groupid=' + encodeURIComponent(args[1]) + '"');
     }
     const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.apple.MobileSMS');
     if (Number(apps.count) !== 1) throw new Error('Open Messages on the Mac first');
     const running = apps.firstObject;
-    if (!running.isActive && args[1] !== '--dry-run') {
-        running.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
-        delay(0.25);
-    }
+    if (!running.isActive && !dryRun) running.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
     const app = $.AXUIElementCreateApplication(running.processIdentifier);
     const timeout = $.AXUIElementSetMessagingTimeout(app, 1);
     if (timeout !== 0) throw new Error('Cannot set the Messages AX timeout (AX error ' + timeout + ')');
     const focusedWindow = () => {
-        if (!running.isActive) throw new Error('Bring Messages to the front on the Mac first');
+        if (!running.isActive) return null;
         const windows = (value(app, 'AXWindows') || []).filter(el => value(el, 'AXSubrole') === 'AXStandardWindow');
         const focused = value(app, 'AXFocusedWindow');
-        if (windows.length !== 1 || !focused || !$.CFEqual(windows[0], focused) || value(focused, 'AXMinimized')) {
-            throw new Error('Keep one Messages window open with its sidebar visible');
-        }
-        return focused;
+        return windows.length === 1 && focused && $.CFEqual(windows[0], focused) && !value(focused, 'AXMinimized') ? focused : null;
     };
-    const window = focusedWindow();
-    const found = sidebars(window, 6);
-    if (found.length !== 1) throw new Error('Cannot find one Messages conversation sidebar');
-    const row = targetRow(found[0], args[0]);
-    const result = Ref();
-    const status = $.AXUIElementCopyActionNames(row, result);
-    if (status !== 0) throw new Error('Cannot read Messages sidebar actions (AX error ' + status + ')');
-    const actions = ObjC.deepUnwrap(result[0]).filter(name => /^(Name:)?Mark as Read(?:\n|$)/.test(name));
-    if (actions.length !== 1 || !value(row, 'AXEnabled')) {
-        throw new Error('This Messages sidebar row does not offer Mark as Read');
-    }
-    if (args[1] === '--dry-run') return 'Exact sidebar target offers Mark as Read. No action performed.';
-    if (!$.CFEqual(window, focusedWindow()) || !$.CFEqual(row, targetRow(found[0], args[0]))) {
-        throw new Error('Messages switched chats or windows');
-    }
-    requireConsole();
-    const performed = $.AXUIElementPerformAction(row, actions[0]);
-    // If Messages times out, verify the read position without retrying the action.
-    if (performed !== 0 && performed !== -25204) throw new Error('Cannot mark this chat as read (AX error ' + performed + ')');
+    // Routing and activation can rebuild the sidebar. Wait for the current
+    // selection and the native command, not a fixed delay or a row custom action.
+    const deadline = Date.now() + (dryRun ? 0 : 3000);
+    let problem;
+    do {
+        const window = focusedWindow();
+        const row = window && selectedRow(window, matches);
+        if (!window) {
+            problem = 'Keep one Messages window in front with its sidebar visible';
+        } else if (!row || !selected()) {
+            problem = 'Cannot verify the selected Messages chat';
+        } else {
+            const command = readCommand(app);
+            if (command) {
+                requireConsole();
+                const currentWindow = selected() && focusedWindow();
+                const currentRow = currentWindow && selectedRow(currentWindow, matches);
+                if (!currentRow || !$.CFEqual(window, currentWindow) || !$.CFEqual(row, currentRow)) {
+                    throw new Error('Messages switched chats or windows');
+                }
+                if (dryRun) return 'Verified exact selected chat and native Mark as Read command. No action performed.';
+                const status = $.AXUIElementPerformAction(command, 'AXPress');
+                // If Messages times out, verify the read position without retrying the action.
+                if (status !== 0 && status !== -25204) throw new Error('Cannot mark this chat as read (AX error ' + status + ')');
+                return;
+            }
+            problem = 'Messages does not offer Mark as Read for the selected chat';
+        }
+        if (!dryRun) delay(0.1);
+    } while (Date.now() < deadline);
+    throw new Error(problem);
 }
 `
