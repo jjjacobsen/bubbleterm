@@ -127,12 +127,12 @@ function selectedRow(window, matches) {
     const selected = value(sidebar, 'AXSelectedChildren') || [];
     if (selected.length !== 1 || !value(selected[0], 'AXSelected')) return null;
     const row = selected[0];
-    const rows = children(sidebar);
-    const exact = rows.filter(el => matches(identifier(el)));
-    if (exact.length) return exact.length === 1 && $.CFEqual(exact[0], row) ? row : null;
-    // Pinned rows can omit AXIdentifier. Require a live selection here and
-    // the exact Messages selection preference before using the menu command.
-    return !identifier(row) && rows.some(el => $.CFEqual(el, row)) ? row : null;
+    const id = identifier(row);
+    if (id) return matches(id) ? row : null;
+    // Pinned selections can be absent from AXChildren and have no identifier.
+    // Confirm the sidebar owns the live row. The caller also checks the exact chat preference.
+    const parent = value(row, 'AXParent');
+    return parent && $.CFEqual(parent, sidebar) ? row : null;
 }
 
 function readCommand(app) {
