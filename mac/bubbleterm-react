@@ -98,7 +98,7 @@ function resolveMedia(chat, guid, target, kind, caption, allowTimeDisambiguation
 }
 
 function mediaAnchors(chat, target, kind, caption, competitors) {
-    const neighbor = (op, order) => query(`
+    const neighbors = (op, order, pivot = target) => query(`
         SELECT CAST(m.ROWID AS TEXT) AS id, CAST(m.date AS TEXT) AS date, m.guid, m.is_from_me AS outgoing, m.text,
                m.date / 1000000000 + 978307200 AS seconds, m.part_count AS parts,
                m.handle_id AS handle,
@@ -112,12 +112,13 @@ function mediaAnchors(chat, target, kind, caption, competitors) {
         FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
         LEFT JOIN message_attachment_join ma ON ma.message_id = m.ROWID
         LEFT JOIN attachment a ON a.ROWID = ma.attachment_id
-        WHERE j.chat_id = ${chat} AND (m.date, m.ROWID) ${op} (${target.date}, ${target.id})
+        WHERE j.chat_id = ${chat} AND (m.date, m.ROWID) ${op} (${pivot.date}, ${pivot.id})
           AND COALESCE(m.associated_message_type, 0) NOT BETWEEN 2000 AND 2007
           AND COALESCE(m.associated_message_type, 0) NOT BETWEEN 3000 AND 3007
-        GROUP BY m.ROWID ORDER BY m.date ${order}, m.ROWID ${order} LIMIT 1`)[0];
-    const before = neighbor('<', 'DESC');
-    const after = neighbor('>', 'ASC');
+        GROUP BY m.ROWID ORDER BY m.date ${order}, m.ROWID ${order} LIMIT 2`);
+    const [before, prior] = neighbors('<', 'DESC');
+    const [after, following] = neighbors('>', 'ASC');
+    const competes = row => competitors.some(other => other.id === row?.id);
     const anchors = [];
     const add = (step, row, text, sameMessage = false, witnessStep = 0) => {
         if (!text?.trim() || /[\x00\ufffc\ufffd]/.test(text) || !row.seconds || ![0, 1].includes(row.outgoing)) return;
@@ -129,38 +130,53 @@ function mediaAnchors(chat, target, kind, caption, competitors) {
     const hasCaption = (row, captionFirst) => row.files === 1 && row.parts === 2 && mediaKind(row.mime) && row.text &&
         messageText({ ...row, text: null }) === (captionFirst ? row.text + '\ufffc' : '\ufffc' + row.text);
     // Do not distinguish consecutive lookalike media using just an anchor on the outside of the run.
-    if (before?.eligible && (caption || !competitors.some(row => row.id === after?.id))) {
+    if (before?.eligible && (caption || !competes(after))) {
         if (!before.files && before.parts === 1) add(-1, before, before.text);
         if (hasCaption(before, false)) add(-1, before, before.text);
     }
-    if (!competitors.some(row => row.id === before?.id)) {
+    if (!competes(before)) {
         if (caption) add(1, target, caption, true);
         else if (after?.eligible && !after.files && after.parts === 1) add(1, after, after.text);
     }
-    if (anchors.length || caption || target.origin || !target.unfiltered || competitors.length !== 1) return anchors;
+    if (anchors.length || caption || target.origin || !target.unfiltered) return anchors;
 
-    // A single outside anchor is not enough if a lookalike is adjacent. Require the lookalike
-    // itself to be present on the other side of the target, as a distinct AX control.
+    // A lookalike pair needs both controls and context outside the pair. A collision on
+    // another date does not invalidate a pair verified by its position in the transcript.
     const standalone = row => row?.eligible && row.files === 1 && row.parts === 1 &&
         mediaKind(row.mime) && messageText({ ...row, text: null }) === '\ufffc';
-    for (const [step, anchor, witness] of [[-1, before, after], [1, after, before]]) {
-        if (witness?.id !== competitors[0].id || !witness.eligible || mediaKind(witness.mime) !== kind ||
-            witness.outgoing !== target.outgoing || witness.handle !== target.handle || witness.date === target.date) continue;
+    for (const [witnessStep, witness, outsideTarget, outsideWitness] of [[-1, before, after, prior], [1, after, before, following]]) {
+        if (!competes(witness) || competes(outsideTarget) || competes(outsideWitness) || !witness.eligible ||
+            mediaKind(witness.mime) !== kind || witness.outgoing !== target.outgoing ||
+            witness.handle !== target.handle || witness.date === target.date) continue;
         // The other photo can supply its own anchor when its caption is on the outside of the pair.
-        if (hasCaption(witness, step === 1)) {
-            add(-2 * step, witness, witness.text, true, -step);
+        if (hasCaption(witness, witnessStep === -1)) {
+            add(2 * witnessStep, witness, witness.text, true, witnessStep);
             continue;
         }
-        if (!standalone(witness) || !anchor?.eligible || !anchor.seconds || ![0, 1].includes(anchor.outgoing) ||
-            anchor.date === target.date) continue;
-        if (standalone(anchor)) {
-            const anchorKind = mediaKind(anchor.mime);
-            const minute = clock(anchor.seconds);
-            if (!mediaCompetitors(chat, sqlQuote(anchor.guid), anchor, anchorKind, minute).length) {
-                anchors.push({ step, kind: anchorKind, minute, outgoing: anchor.outgoing, witnessStep: -step });
+        if (!standalone(witness)) continue;
+        for (const [step, anchor] of [[-witnessStep, outsideTarget], [2 * witnessStep, outsideWitness]]) {
+            if (!anchor?.eligible || !anchor.seconds || ![0, 1].includes(anchor.outgoing) ||
+                anchor.date === target.date || anchor.date === witness.date) continue;
+            if (standalone(anchor)) {
+                const anchorKind = mediaKind(anchor.mime);
+                const minute = clock(anchor.seconds);
+                if (!mediaCompetitors(chat, sqlQuote(anchor.guid), anchor, anchorKind, minute).length) {
+                    anchors.push({ step, kind: anchorKind, minute, outgoing: anchor.outgoing, witnessStep });
+                }
+            } else if (!anchor.files && anchor.parts === 1) {
+                add(step, anchor, messageText(anchor), false, witnessStep);
             }
-        } else if (!anchor.files && anchor.parts === 1) {
-            add(step, anchor, messageText(anchor), false, -step);
+        }
+        if (witnessStep === -1 ? !after : !following) {
+            const last = witnessStep === -1 ? target : witness;
+            const first = witnessStep === -1 ? witness : target;
+            const tail = () => {
+                // Recheck the latest rows while validating the live target, not just at resolution.
+                const [newest, previous] = neighbors('>=', 'DESC', first);
+                return newest?.id === last.id && newest.date === last.date && newest.eligible &&
+                    previous?.id === first.id && previous.date === first.date && previous.eligible;
+            };
+            anchors.push({ step: witnessStep === -1 ? 0 : 1, witnessStep, tail });
         }
     }
     return anchors;
@@ -394,10 +410,12 @@ const children = element => value(element, 'AXChildren') || [];
 const role = element => value(element, 'AXRole');
 const identifier = element => value(element, 'AXIdentifier');
 
-function hasAction(element, name) {
+function actionNames(element) {
     const result = Ref();
-    return $.AXUIElementCopyActionNames(element, result) === 0 && ObjC.deepUnwrap(result[0]).includes(name);
+    return $.AXUIElementCopyActionNames(element, result) === 0 ? ObjC.deepUnwrap(result[0]) : [];
 }
+
+const hasAction = (element, name) => actionNames(element).includes(name);
 
 function find(root, matches, prune = () => false) {
     if (matches(root)) return [root];
@@ -542,6 +560,13 @@ function mediaOwners(view, visible, target) {
     if (target.anchors.length && value(view, 'AXDescription') !== 'Messages') return [];
     const rows = target.anchors.length ? children(view).filter(row => !transcriptMarker(row)) : [];
     const anchors = target.anchors.flatMap(anchor => {
+        if (anchor.tail) {
+            // AXChildren is a viewport slice, not the full transcript. Require native
+            // evidence of the bottom before treating its last row as the last message.
+            const actions = actionNames(view);
+            return actions.includes('AXScrollUpByPage') && !actions.includes('AXScrollDownByPage') ?
+                [{ ...anchor, index: rows.length - 1 }] : [];
+        }
         const matches = rows.flatMap((row, index) => {
             if (anchor.kind) {
                 const control = mediaControl(row, anchor);
@@ -575,12 +600,14 @@ function mediaOwners(view, visible, target) {
             if (!witnessRow) return false;
             const witness = mediaControl(witnessRow, target);
             if (!witness || witness.sender !== control.sender || $.CFEqual(witness.button, control.button)) return false;
-            // AX only exposes a slice of the transcript. Both lookalikes and their exact anchor
-            // must be present as adjoining on-screen rows, not inferred from a partial list.
+            // Require adjoining, on-screen rows, not matches inferred from a partial list.
             const [, top, , height] = bounds(view);
-            const frames = [anchor.index, index, witnessIndex].sort((a, b) => a - b).map(i => bounds(rows[i]));
-            return frames.every(([, y, , h], index) => y < top + height && y + h > top &&
-                (!index || y > frames[index - 1][1]));
+            const indices = anchor.tail ? [index, witnessIndex] : [anchor.index, index, witnessIndex];
+            const frames = indices.sort((a, b) => a - b).map(i => bounds(rows[i]));
+            if (!frames.every(([, y, , h], index) => y < top + height && y + h > top &&
+                (!index || y > frames[index - 1][1]))) return false;
+            const [, lastY, , lastHeight] = frames[frames.length - 1];
+            return !anchor.tail || (lastY + lastHeight <= top + height && anchor.tail());
         }))) return [];
         return [control.button];
     });
