@@ -2176,7 +2176,7 @@ func (m *ui) composerLines(height int) []string {
 	if width >= 8 {
 		inner -= 4 // reserve the two sides of the box and their padding
 	}
-	prefix, context := "> ", ""
+	var prefix, context string
 	key := m.plainDraftKey()
 	if m.focus == uiCompose {
 		key = m.composeDraft
@@ -2202,14 +2202,24 @@ func (m *ui) composerLines(height int) []string {
 		room--
 	}
 	focused := m.focus == uiCompose || m.focus == uiEdit
-	left, right := "[", "]"
+	var style, reset string
 	if focused {
-		style := "\x1b[1m" + string(m.accent)
-		left, right = style+left+"\x1b[22;39m", style+right+"\x1b[22;39m"
+		style, reset = "\x1b[1m"+string(m.accent), "\x1b[22;39m"
 	}
-	for _, line := range draft.visibleLines(prefix, inner, min(5, room), focused) {
+	input := draft.visibleLines(prefix, inner, min(5, room), focused)
+	for i, line := range input {
 		if inner < width {
-			line = left + " " + pad(line, inner) + " " + right
+			left, right := "[", "]"
+			switch {
+			case len(input) == 1:
+			case i == 0:
+				left, right = "┌", "┐"
+			case i == len(input)-1:
+				left, right = "└", "┘"
+			default:
+				left, right = "│", "│"
+			}
+			line = style + left + reset + " " + pad(line, inner) + " " + style + right + reset
 		}
 		lines = append(lines, ansi.Truncate(line, width, ""))
 	}
