@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"image"
+	"image/color"
 	"image/png"
 	"math/rand/v2"
 	"os"
@@ -142,6 +144,51 @@ func (g *graphics) close() {
 	}
 	clear(g.images)
 	g.supported = false
+}
+
+// Keep a text version of the rounded PNG for terminals without Kitty graphics.
+func prepareAvatar(data []byte, graphics bool) chatAvatar {
+	if len(data) == 0 {
+		return chatAvatar{}
+	}
+	im, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return chatAvatar{}
+	}
+	a := chatAvatar{rows: avatarCellRows(im)}
+	if graphics {
+		a.png = data
+	}
+	return a
+}
+
+func avatarCellRows(im image.Image) (rows avatarRows) {
+	// Each half-block represents one of two vertical pixels in a cell.
+	bounds := im.Bounds()
+	pixel := func(col, row int) color.NRGBA {
+		x := bounds.Min.X + (2*col+1)*bounds.Dx()/(2*avatarWidth)
+		y := bounds.Min.Y + (2*row+1)*bounds.Dy()/(4*chatEntryHeight)
+		return color.NRGBAModel.Convert(im.At(x, y)).(color.NRGBA)
+	}
+	for row := range rows {
+		var out strings.Builder
+		for col := range avatarWidth {
+			upper, lower := pixel(col, 2*row), pixel(col, 2*row+1)
+			switch {
+			case upper.A < 128 && lower.A < 128:
+				out.WriteByte(' ')
+			case upper.A < 128:
+				fmt.Fprintf(&out, "\x1b[38;2;%d;%d;%dm▄", lower.R, lower.G, lower.B)
+			case lower.A < 128:
+				fmt.Fprintf(&out, "\x1b[38;2;%d;%d;%dm▀", upper.R, upper.G, upper.B)
+			default:
+				fmt.Fprintf(&out, "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm▀\x1b[49m", upper.R, upper.G, upper.B, lower.R, lower.G, lower.B)
+			}
+		}
+		out.WriteString("\x1b[39m")
+		rows[row] = out.String()
+	}
+	return rows
 }
 
 // Kitty's gen/rowcolumn-diacritics.txt, in protocol index order.

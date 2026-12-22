@@ -109,23 +109,18 @@ func (m *ui) updateFlash(layout paneLayout) {
 	}
 	pattern := regexp.MustCompile("(?i)" + regexp.QuoteMeta(s.query))
 	var blocked [26]bool
-	if sidebar := m.sidebarWidth(); sidebar > 0 || m.focus == uiChats {
-		width := sidebar
-		if width == 0 {
-			width = m.width
-		}
-		if width > chatMarkerWidth {
-			for row := range layout.bodyHeight {
-				i := m.chatIndexAt(m.chatTop + row)
-				if i >= 0 && i < len(m.chats) {
-					name := ansi.Truncate(chatLabel(m.chats[i], m.chats), width-chatMarkerWidth, "")
-					if spans := flashMatches(pattern, name, &blocked); len(spans) > 0 {
-						s.targets = append(s.targets, flashResult{
-							flashTarget: flashTarget{uiChats, i}, id: flashID{focus: uiChats, item: m.chats[i].ID},
-							jump: i, end: spans[0][1],
-						})
-					}
-				}
+	if width := m.chatTextWidth(); m.chatPaneVisible() && width > 0 {
+		for row := m.chatTop; row < m.chatTop+layout.bodyHeight; row++ {
+			i := m.chatIndexAt(row)
+			if i < 0 || row != m.chatRow(i)+chatNameRow {
+				continue
+			}
+			name := ansi.Truncate(chatLabel(m.chats[i], m.chats), width, "")
+			if spans := flashMatches(pattern, name, &blocked); len(spans) > 0 {
+				s.targets = append(s.targets, flashResult{
+					flashTarget: flashTarget{uiChats, i}, id: flashID{focus: uiChats, item: m.chats[i].ID},
+					jump: i, end: spans[0][1],
+				})
 			}
 		}
 	}

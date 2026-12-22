@@ -184,8 +184,11 @@ type ui struct {
 	accents chan themeAccent
 	started time.Time
 
-	previews     map[string]*photoPreview
-	previewsBusy int
+	previews      map[string]*photoPreview
+	previewsBusy  int
+	avatars       map[int]avatarRows
+	avatarsBusy   bool
+	avatarRetryAt time.Time
 
 	width, height                   int
 	focus                           int
@@ -417,6 +420,9 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.overlay != "" {
 			if !k.Paste {
 				m.overlayKey(key)
+				if m.overlay == "" && m.focus != uiHidden {
+					return m, m.loadPaneGraphics(m.layout())
+				}
 			}
 			return m, nil
 		}
@@ -428,6 +434,9 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.flashKey(k)
 			if m.flash == nil && k.Type != tea.KeyEsc {
 				m.resumeSelection()
+				layout := m.layout()
+				m.keepSelectionVisible(layout)
+				return m, m.loadPaneGraphics(layout)
 			}
 			return m, nil
 		}
@@ -483,9 +492,13 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.updateFlash(layout)
 	}
 	if wasHidden || m.focus == uiHidden {
-		return m, tea.Batch(cmd, outgoing, view)
+		return m, tea.Batch(cmd, outgoing, view, m.loadAvatars(layout.bodyHeight))
 	}
-	return m, tea.Batch(cmd, outgoing, view, m.loadPreviews(layout.historyHeight))
+	return m, tea.Batch(cmd, outgoing, view, m.loadPaneGraphics(layout))
+}
+
+func (m *ui) loadPaneGraphics(layout paneLayout) tea.Cmd {
+	return tea.Batch(m.loadAvatars(layout.bodyHeight), m.loadPreviews(layout.historyHeight))
 }
 
 func (m *ui) mousePane(k tea.MouseMsg, layout paneLayout) (pane, row int, ok bool) {
@@ -526,9 +539,10 @@ func (m *ui) wheel(k tea.MouseMsg) tea.Cmd {
 	}
 	if pane == uiChats {
 		height := layout.bodyHeight
-		top := clampTop(m.chatTop+step*min(3, height), height, m.chatRow(len(m.chats)-1)+1)
+		top := clampTop(m.chatTop+step*min(chatEntryHeight, height), height, m.chatListRows())
 		if top != m.chatTop {
 			m.chatTop, m.chatScrolled = top, true
+			return m.loadAvatars(height)
 		}
 	} else if height := layout.historyHeight; row < height {
 		top := clampTop(m.rowTop+step*min(3, height), height, len(m.rows))
@@ -557,7 +571,7 @@ func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
 	}
 	if pane == uiChats {
 		index := m.chatIndexAt(m.chatTop + row)
-		if index >= 0 && index < len(m.chats) {
+		if index >= 0 {
 			m.chatIndex = index
 			return m.openSelectedChat(true), true
 		}
@@ -788,6 +802,8 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		}
 		m.readFailure = readFailure{request.target, fmt.Errorf("%s: %w", request.action, msg.err)}
 		return m.loadChats()
+	case avatarsLoaded:
+		m.finishAvatars(msg)
 	case previewLoaded:
 		m.previewsBusy--
 		if msg.err == nil && m.previews[msg.key] == msg.preview {
@@ -1133,7 +1149,7 @@ func (m *ui) moveChat(key string) {
 		return
 	}
 	m.chatScrolled = false
-	next := moveIndex(key, m.chatIndex, len(m.chats), m.layout().bodyHeight)
+	next := moveIndex(key, m.chatIndex, len(m.chats), m.layout().bodyHeight/chatEntryHeight)
 	if next != m.chatIndex {
 		m.chatIndex, m.focus = next, uiChats
 	}
@@ -1786,13 +1802,6 @@ func (m *ui) loadPreviews(height int) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-func (m *ui) sidebarWidth() int {
-	if m.width < 72 {
-		return 0
-	}
-	return min(30, m.width/3)
-}
-
 func (m *ui) historyWidth() int {
 	if sidebar := m.sidebarWidth(); sidebar > 0 {
 		return m.width - sidebar - 3
@@ -1800,47 +1809,11 @@ func (m *ui) historyWidth() int {
 	return m.width
 }
 
-const (
-	chatMarkerWidth    = 4
-	historyMarkerWidth = 2
-)
+const historyMarkerWidth = 2
 
 func (m *ui) historyBlockWidth() int {
 	width := m.historyWidth()
 	return min(width, max(historyMarkerWidth+2, width-width/3))
-}
-
-func (m *ui) chatRow(index int) int {
-	if m.pinnedCount == 0 {
-		return index
-	}
-	if index < m.pinnedCount {
-		return index + 1
-	}
-	return index + 2
-}
-
-func (m *ui) chatIndexAt(row int) int {
-	if m.pinnedCount == 0 {
-		return row
-	}
-	switch {
-	case row == 0 || row == m.pinnedCount+1:
-		return -1
-	case row <= m.pinnedCount:
-		return row - 1
-	default:
-		return row - 2
-	}
-}
-
-func (m *ui) scrollChats(top, index, height int) int {
-	row := m.chatRow(index)
-	top = scrollTop(top, row, height, m.chatRow(len(m.chats)-1)+1)
-	if height > 1 && m.pinnedCount > 0 && top == row && (index == 0 || index == m.pinnedCount) {
-		top--
-	}
-	return top
 }
 
 func (m *ui) resumeSelection() {
@@ -1855,7 +1828,7 @@ func (m *ui) resumeSelection() {
 func (m *ui) keepSelectionVisible(layout paneLayout) {
 	bodyHeight := max(1, layout.bodyHeight)
 	if m.chatScrolled {
-		m.chatTop = clampTop(m.chatTop, bodyHeight, m.chatRow(len(m.chats)-1)+1)
+		m.chatTop = clampTop(m.chatTop, bodyHeight, m.chatListRows())
 	} else {
 		m.chatTop = m.scrollChats(m.chatTop, m.chatIndex, bodyHeight)
 	}
@@ -1958,48 +1931,6 @@ func (m *ui) mainView() string {
 		lines = append(lines, m.footer())
 	}
 	return strings.Join(lines, "\n")
-}
-
-func (m *ui) chatLine(row int) string {
-	if len(m.chats) == 0 && row == 0 {
-		if len(m.hidden.chats) > 0 {
-			return "No visible chats"
-		}
-		if m.chatsBusy {
-			return ""
-		}
-		return "No chats"
-	}
-	selected, top := m.chatIndex, m.chatTop
-	if m.focus == uiChats {
-		selected, top = m.searchSelection(selected, top)
-	}
-	index := m.chatIndexAt(top + row)
-	if index < 0 {
-		if top+row == 0 {
-			return "\x1b[2mPinned\x1b[22m"
-		}
-		if m.pinnedCount < len(m.chats) {
-			return "\x1b[2mRecent\x1b[22m"
-		}
-		return ""
-	}
-	if index >= len(m.chats) {
-		return ""
-	}
-	c := m.chats[index]
-	name := chatLabel(c, m.chats)
-	mark := chatMarker(index == selected, m.chatUnread(c))
-	width := m.sidebarWidth()
-	if width == 0 {
-		width = m.width
-	}
-	if m.search != nil && m.focus == uiChats {
-		if label, ok := m.search.chatLabels[index]; ok {
-			name = m.search.highlight(index, label, width-chatMarkerWidth)
-		}
-	}
-	return mark + m.flash.overlay(flashTarget{uiChats, index}, name, width-chatMarkerWidth)
 }
 
 func (m *ui) historyLine(row int) string {
