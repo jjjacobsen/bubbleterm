@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 )
 
@@ -25,8 +26,20 @@ type graphicImage struct {
 	lines []string
 }
 
-// Use Bubble Tea's default stdout so frame writes and graphics writes share the
-// same os.File. Do not probe the terminal: replies could reach the key parser.
+// Bubble Tea flushes each frame in one Write. Let the terminal paint the
+// completed frame instead of showing individual lines as they change.
+type frameOutput struct{ term.File }
+
+func (out frameOutput) Write(frame []byte) (int, error) {
+	const begin, end = ansi.SetSynchronizedOutputMode, ansi.ResetSynchronizedOutputMode
+	buf := make([]byte, 0, len(begin)+len(frame)+len(end))
+	buf = append(buf, begin...)
+	buf = append(buf, frame...)
+	n, err := out.File.Write(append(buf, end...))
+	return min(len(frame), max(0, n-len(begin))), err
+}
+
+// Do not probe the terminal: replies could reach the key parser.
 func newGraphics() *graphics {
 	name, program := os.Getenv("TERM"), os.Getenv("TERM_PROGRAM")
 	if name == "dumb" || os.Getenv("TMUX") != "" || os.Getenv("STY") != "" ||

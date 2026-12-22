@@ -269,7 +269,7 @@ func runUI(b *backend) error {
 	}()
 	m.accents = make(chan themeAccent)
 	go watchAccent(done, m.accents)
-	_, err = tea.NewProgram(m, tea.WithAltScreen(), tea.WithReportFocus(), tea.WithMouseCellMotion(), tea.WithFilter(func(_ tea.Model, msg tea.Msg) tea.Msg {
+	_, err = tea.NewProgram(m, tea.WithOutput(frameOutput{os.Stdout}), tea.WithAltScreen(), tea.WithReportFocus(), tea.WithMouseCellMotion(), tea.WithFilter(func(_ tea.Model, msg tea.Msg) tea.Msg {
 		switch msg.(type) {
 		case tea.QuitMsg, tea.InterruptMsg:
 			g.close()
@@ -1770,6 +1770,8 @@ func (m *ui) loadPreviews(height int) tea.Cmd {
 		}
 		if p := m.previews[key]; p != nil {
 			visible[key] = p
+		} else if cached := m.g.images[key]; cached != nil {
+			visible[key] = &photoPreview{rows: cached.lines}
 		} else if m.previewsBusy < previewWorkers {
 			p := &photoPreview{}
 			visible[key] = p

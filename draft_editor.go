@@ -29,6 +29,7 @@ func editInNeovim(draft *messageDraft) tea.Cmd {
 			return draftEdited{draft: draft, err: err}
 		}
 		cmd := exec.Command("nvim", "-n", "-i", "NONE", "+set nobackup nowritebackup noundofile", "+normal! G$", "--", path)
+		cmd.Stdout = os.Stdout // Neovim needs the terminal directly, not the frame writer.
 		return tea.ExecProcess(cmd, func(err error) tea.Msg {
 			defer os.RemoveAll(dir)
 			var data []byte
