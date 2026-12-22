@@ -12,10 +12,16 @@ import (
 )
 
 type flashTarget struct{ focus, index int }
+type flashID struct{ focus, item, attachment, link int }
+
+type flashResult struct {
+	flashTarget
+	id flashID
+}
 
 type flashSearch struct {
 	query, keys string
-	targets     []flashTarget
+	targets     []flashResult
 	labels      map[flashTarget]string
 }
 
@@ -64,7 +70,7 @@ func (m *ui) flashLabelKey(r rune) bool {
 	s := m.flash
 	keys := s.keys + string(r)
 	for _, target := range s.targets {
-		label := s.labels[target]
+		label := s.labels[target.flashTarget]
 		if !strings.HasPrefix(label, keys) {
 			continue
 		}
@@ -89,6 +95,10 @@ func (m *ui) flashLabelKey(r rune) bool {
 
 func (m *ui) updateFlash(layout paneLayout) {
 	s := m.flash
+	previous := make(map[flashID]string, len(s.labels))
+	for _, result := range s.targets {
+		previous[result.id] = s.labels[result.flashTarget]
+	}
 	s.targets = s.targets[:0]
 	clear(s.labels)
 	if s.query == "" {
@@ -107,7 +117,7 @@ func (m *ui) updateFlash(layout paneLayout) {
 				if i >= 0 && i < len(m.chats) {
 					name := ansi.Truncate(chatLabel(m.chats[i], m.chats), width-4, "")
 					if len(flashMatches(pattern, name, &blocked)) > 0 {
-						s.targets = append(s.targets, flashTarget{uiChats, i})
+						s.targets = append(s.targets, flashResult{flashTarget{uiChats, i}, flashID{focus: uiChats, item: m.chats[i].ID}})
 					}
 				}
 			}
@@ -116,28 +126,65 @@ func (m *ui) updateFlash(layout paneLayout) {
 	if m.sidebarWidth() > 0 || m.focus == uiHistory {
 		m.matchVisibleHistory(pattern, layout.historyHeight, &blocked)
 	}
-	var first []byte
-	for i, used := range blocked {
-		if !used {
-			first = append(first, 'a'+byte(i))
+	s.assignLabels(blocked, previous)
+}
+
+func (s *flashSearch) assignLabels(blocked [26]bool, previous map[flashID]string) {
+	const home = "asdfghjkl"
+	const rest = "qwertyuiopzxcvbnm"
+	const letters = home + rest
+	// Vary the preferred home-row key by query, not by refresh.
+	start := 0
+	for _, r := range s.query {
+		start = (start*31 + int(unicode.ToLower(r))) % len(home)
+	}
+	first := make([]byte, 0, len(letters))
+	for _, key := range home[start:] + home[:start] + rest {
+		if !blocked[key-'a'] {
+			first = append(first, byte(key))
 		}
 	}
+	pending := s.keys
+	s.keys = ""
 	if len(first) == 0 {
 		return
 	}
 	// Only the first key must be safe. Use all letters for the remaining keys.
 	labelWidth := 1
-	for n := len(s.targets) - 1; n >= len(first); n /= 26 {
+	for n := len(s.targets) - 1; n >= len(first); n /= len(letters) {
 		labelWidth++
 	}
-	label := make([]byte, labelWidth)
-	for i, target := range s.targets {
-		for j := labelWidth - 1; j > 0; j-- {
-			label[j] = 'a' + byte(i%26)
-			i /= 26
+	// Reserve reusable labels before assigning any new ones.
+	used := make(map[string]bool, len(s.targets))
+	for _, result := range s.targets {
+		old := previous[result.id]
+		if len(old) == labelWidth && !blocked[old[0]-'a'] && !used[old] {
+			s.labels[result.flashTarget] = old
+			used[old] = true
+			if strings.HasPrefix(old, pending) {
+				s.keys = pending
+			}
 		}
-		label[0] = first[i]
-		s.labels[target] = string(label)
+	}
+	label := make([]byte, labelWidth)
+	next := 0
+	for _, result := range s.targets {
+		if s.labels[result.flashTarget] != "" {
+			continue
+		}
+		for {
+			i := next
+			next++
+			for j := labelWidth - 1; j > 0; j-- {
+				label[j] = letters[i%len(letters)]
+				i /= len(letters)
+			}
+			label[0] = first[i]
+			if !used[string(label)] {
+				s.labels[result.flashTarget] = string(label)
+				break
+			}
+		}
 	}
 }
 
@@ -215,7 +262,8 @@ func (m *ui) matchVisibleHistory(pattern *regexp.Regexp, height int, blocked *[2
 					continue // whitespace discarded by wrapping
 				}
 			}
-			m.flash.targets = append(m.flash.targets, flashTarget{uiHistory, row})
+			id := flashID{uiHistory, m.messages[line.messageIndex].ID, line.attachmentIndex, line.linkNumber}
+			m.flash.targets = append(m.flash.targets, flashResult{flashTarget{uiHistory, row}, id})
 			last = row
 			break
 		}
