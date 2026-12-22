@@ -111,8 +111,8 @@ func (m *ui) updateFlash(layout paneLayout) {
 	var blocked [26]bool
 	if width := m.chatTextWidth(); m.chatPaneVisible() && width > 0 {
 		for row := m.chatTop; row < m.chatTop+layout.bodyHeight; row++ {
-			i := m.chatIndexAt(row)
-			if i < 0 || row != m.chatRow(i)+chatNameRow {
+			i := m.chatNameIndexAt(row)
+			if i < 0 {
 				continue
 			}
 			name := ansi.Truncate(chatLabel(m.chats[i], m.chats), width, "")

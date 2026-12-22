@@ -186,7 +186,8 @@ type ui struct {
 
 	previews      map[string]*photoPreview
 	previewsBusy  int
-	avatars       map[int]avatarRows
+	avatars       map[int]chatAvatar
+	avatarRender  avatarRender
 	avatarsBusy   bool
 	avatarRetryAt time.Time
 
@@ -738,6 +739,7 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		return m.waitForAccent
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.resizeAvatars()
 		m.setHistory(m.messages, !m.rowScrolled && m.rowIndex == len(m.rows)-1)
 		if m.search != nil && m.focus == uiHistory {
 			m.updateSearch()

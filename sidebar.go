@@ -1,35 +1,20 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 	"time"
-	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/rivo/uniseg"
 )
 
 const (
 	chatEntryHeight = 2
-	chatNameRow     = 0
+	chatNameRow     = 1
 	chatMarkerWidth = 4
 	avatarWidth     = 4
 	avatarBatchSize = 24
 )
-
-type avatarRows [chatEntryHeight]string
-
-type chatAvatar struct {
-	rows avatarRows
-	png  []byte
-}
-
-type avatarsLoaded struct {
-	avatars map[int]chatAvatar
-	err     error
-}
 
 func (m *ui) sidebarWidth() int {
 	if m.width < 72 {
@@ -49,12 +34,13 @@ func (m *ui) chatPaneWidth() int {
 	return m.width
 }
 
+// An entry starts with the shared gap before its name. A section ends with one last gap.
 func (m *ui) chatRow(index int) int {
 	row := index * chatEntryHeight
 	if m.pinnedCount > 0 {
 		row++ // Pinned header
 		if index >= m.pinnedCount {
-			row++ // Recent header
+			row += 2 // Last avatar edge, then Recent header.
 		}
 	}
 	return row
@@ -64,7 +50,7 @@ func (m *ui) chatListRows() int {
 	if len(m.chats) == 0 {
 		return 0
 	}
-	return m.chatRow(len(m.chats)-1) + chatEntryHeight
+	return m.chatRow(len(m.chats)-1) + chatEntryHeight + 1
 }
 
 func (m *ui) chatIndexAt(row int) int {
@@ -73,15 +59,25 @@ func (m *ui) chatIndexAt(row int) int {
 	}
 	if m.pinnedCount > 0 {
 		row--
-		recent := m.pinnedCount * chatEntryHeight
-		if row == -1 || row == recent {
+		pinnedEnd := m.pinnedCount * chatEntryHeight
+		switch {
+		case row == -1 || row == pinnedEnd+1:
 			return -1
-		}
-		if row > recent {
-			row--
+		case row == pinnedEnd:
+			return m.pinnedCount - 1 // Last avatar edge.
+		case row > pinnedEnd+1:
+			row -= 2
 		}
 	}
-	return row / chatEntryHeight
+	return min(row/chatEntryHeight, len(m.chats)-1)
+}
+
+func (m *ui) chatNameIndexAt(row int) int {
+	i := m.chatIndexAt(row)
+	if i >= 0 && row == m.chatRow(i)+chatNameRow {
+		return i
+	}
+	return -1
 }
 
 func (m *ui) scrollChats(top, index, height int) int {
@@ -94,8 +90,11 @@ func (m *ui) scrollChats(top, index, height int) int {
 		return scrollTop(top, start+chatNameRow, height, size)
 	}
 	end := start + chatEntryHeight - 1
+	if height > chatEntryHeight {
+		end++ // Include the bottom of the avatar when it fits.
+	}
 	top = clampTop(max(end-height+1, min(top, start)), height, size)
-	if height > chatEntryHeight && m.pinnedCount > 0 && top == start && (index == 0 || index == m.pinnedCount) {
+	if height > chatEntryHeight+1 && m.pinnedCount > 0 && top == start && (index == 0 || index == m.pinnedCount) {
 		top--
 	}
 	return top
@@ -167,33 +166,26 @@ func (m *ui) chatLine(row int) string {
 	}
 	selected, top := m.chatSelection()
 	absolute := top + row
-	index := m.chatIndexAt(absolute)
+	index := m.chatNameIndexAt(absolute)
+	width := m.chatPaneWidth()
 	if index < 0 {
 		switch {
 		case m.pinnedCount > 0 && absolute == 0:
 			return "\x1b[2mPinned\x1b[22m"
 		case m.pinnedCount > 0 && m.pinnedCount < len(m.chats) && absolute == m.chatRow(m.pinnedCount)-1:
 			return "\x1b[2mRecent\x1b[22m"
+		case fitsChatAvatar(width):
+			return strings.Repeat(" ", chatMarkerWidth) + m.avatarGap(absolute)
 		}
 		return ""
 	}
 	c := m.chats[index]
-	line := absolute - m.chatRow(index)
-	width := m.chatPaneWidth()
-	markerWidth := chatMarkerCells(width)
-	prefix := strings.Repeat(" ", markerWidth)
-	if line == chatNameRow {
-		prefix = sidebarMark(markerWidth, index == selected, m.chatUnread(c))
-	}
+	prefix := sidebarMark(chatMarkerCells(width), index == selected, m.chatUnread(c))
 	if fitsChatAvatar(width) {
-		avatar := m.avatars[c.ID][line]
-		if avatar == "" {
-			avatar = avatarInitials(c, line)
-		}
-		prefix += avatar + " "
+		prefix += m.avatarCenter(c) + " "
 	}
 	textWidth := m.chatTextWidth()
-	if line != chatNameRow || textWidth < 1 {
+	if textWidth < 1 {
 		return prefix
 	}
 	name := chatLabel(c, m.chats)
@@ -206,65 +198,38 @@ func (m *ui) chatLine(row int) string {
 	return prefix + m.flash.overlay(flashTarget{uiChats, index}, name, textWidth)
 }
 
-func avatarInitials(c chat, line int) string {
-	colors := [...]string{"93;69;139", "43;93;128", "57;105;89", "148;66;95", "133;86;62", "77;85;139"}
-	color := colors[uint(c.ID)%uint(len(colors))]
-	if line == chatNameRow {
-		words := strings.Fields(chatName(c))
-		initials := "?"
-		if len(words) > 0 {
-			initials = avatarInitial(words[0])
-		}
-		if len(words) > 1 {
-			initials += avatarInitial(words[len(words)-1])
-		}
-		left := (avatarWidth - ansi.StringWidth(initials)) / 2
-		return "\x1b[48;2;" + color + "m\x1b[38;2;255;255;255;1m" + strings.Repeat(" ", left) + pad(initials, avatarWidth-left) + "\x1b[22;39;49m"
-	}
-	return "\x1b[38;2;" + color + "m▀▀▀▀\x1b[39m"
-}
-
-func avatarInitial(word string) string {
-	word = strings.TrimLeftFunc(word, unicode.IsPunct)
-	initial, _, width, _ := uniseg.FirstGraphemeClusterInString(word, -1)
-	if width == 0 {
-		return "?"
-	}
-	return strings.ToUpper(initial)
-}
-
 func (m *ui) loadAvatars(height int) tea.Cmd {
-	if m.avatarsBusy || time.Now().Before(m.avatarRetryAt) || m.overlay != "" || m.newChat != nil || m.focus == uiHidden ||
+	if height < 1 || m.overlay != "" || m.newChat != nil || m.focus == uiHidden ||
 		!m.chatPaneVisible() || !fitsChatAvatar(m.chatPaneWidth()) {
 		return nil
 	}
 	_, top := m.chatSelection()
+	m.placeAvatarStrips(top, height)
+	if m.avatarsBusy || time.Now().Before(m.avatarRetryAt) {
+		return nil
+	}
 	var chats []chat
-	for row, end := top, min(top+height, m.chatListRows()); row < end && len(chats) < avatarBatchSize; {
-		i := m.chatIndexAt(row)
-		if i < 0 {
-			row++ // Section header
-			continue
+	// A visible gap can contain part of a photo whose name is out of view.
+	for row := top - 1; row <= top+height && len(chats) < avatarBatchSize; row++ {
+		if i := m.chatNameIndexAt(row); i >= 0 {
+			c := m.chats[i]
+			if _, cached := m.avatars[c.ID]; !cached {
+				chats = append(chats, c)
+			}
 		}
-		c := m.chats[i]
-		if _, cached := m.avatars[c.ID]; !cached {
-			chats = append(chats, c)
-		}
-		row = m.chatRow(i) + chatEntryHeight
 	}
 	if len(chats) == 0 {
 		return nil
 	}
 	m.avatarsBusy = true
-	graphics := m.g.supported
 	return func() tea.Msg {
-		data, err := m.b.avatars(chats)
+		photos, err := m.b.avatars(chats)
 		if err != nil {
 			return avatarsLoaded{err: err}
 		}
 		avatars := make(map[int]chatAvatar, len(chats))
 		for _, c := range chats {
-			avatars[c.ID] = prepareAvatar(data[c.ID], graphics)
+			avatars[c.ID] = prepareAvatar(photos[c.ID])
 		}
 		return avatarsLoaded{avatars: avatars}
 	}
@@ -278,15 +243,9 @@ func (m *ui) finishAvatars(msg avatarsLoaded) {
 		return
 	}
 	if m.avatars == nil {
-		m.avatars = make(map[int]avatarRows)
+		m.avatars = make(map[int]chatAvatar)
 	}
 	for id, a := range msg.avatars {
-		rows := a.rows
-		if len(a.png) > 0 {
-			if placed, err := m.g.place(fmt.Sprintf("avatar:%d", id), a.png, avatarWidth, chatEntryHeight); err == nil {
-				copy(rows[:], placed)
-			}
-		}
-		m.avatars[id] = rows
+		m.avatars[id] = a
 	}
 }

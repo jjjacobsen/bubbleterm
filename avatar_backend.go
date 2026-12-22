@@ -8,7 +8,7 @@ import (
 	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
-	"image/png"
+	_ "image/png"
 	"io"
 	"math"
 )
@@ -115,7 +115,7 @@ end
 `
 
 // avatars omits chats without usable photos so the UI can show placeholders.
-func (b backend) avatars(chats []chat) (map[int][]byte, error) {
+func (b backend) avatars(chats []chat) (map[int]image.Image, error) {
 	request := struct {
 		Direct map[string][]int `json:"direct"`
 		Groups []int            `json:"groups"`
@@ -127,7 +127,7 @@ func (b backend) avatars(chats []chat) (map[int][]byte, error) {
 			request.Direct[addr] = append(request.Direct[addr], c.ID)
 		}
 	}
-	photos := make(map[int][]byte)
+	photos := make(map[int]image.Image)
 	if len(request.Direct) == 0 && len(request.Groups) == 0 {
 		return photos, nil
 	}
@@ -154,12 +154,9 @@ func (b backend) avatars(chats []chat) (map[int][]byte, error) {
 		if err != nil {
 			continue // Fall back for an unsupported or damaged photo.
 		}
-		var pngData bytes.Buffer
-		if err := png.Encode(&pngData, cropAvatar(src)); err != nil {
-			return nil, fmt.Errorf("encode chat avatar: %w", err)
-		}
+		photo := cropAvatar(src)
 		for _, id := range row.IDs {
-			photos[id] = pngData.Bytes()
+			photos[id] = photo
 		}
 	}
 }
