@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/rivo/uniseg"
 )
 
 type flashTarget struct{ focus, index int }
@@ -16,13 +17,15 @@ type flashID struct{ focus, item, attachment, link int }
 
 type flashResult struct {
 	flashTarget
-	id flashID
+	id        flashID
+	jump, end int // selection index and match end byte offset in the label row
+	label     string
 }
 
 type flashSearch struct {
 	query, keys string
 	targets     []flashResult
-	labels      map[flashTarget]string
+	byRow       map[flashTarget]int
 }
 
 func (m *ui) flashKey(k tea.KeyMsg) {
@@ -70,16 +73,16 @@ func (m *ui) flashLabelKey(r rune) bool {
 	s := m.flash
 	keys := s.keys + string(r)
 	for _, target := range s.targets {
-		label := s.labels[target.flashTarget]
+		label := target.label
 		if !strings.HasPrefix(label, keys) {
 			continue
 		}
 		if label == keys {
 			m.flash, m.focus = nil, target.focus
 			if target.focus == uiChats {
-				m.chatIndex = target.index
+				m.chatIndex = target.jump
 			} else {
-				m.rowIndex = target.index
+				m.rowIndex = target.jump
 			}
 		} else {
 			s.keys = keys
@@ -95,12 +98,12 @@ func (m *ui) flashLabelKey(r rune) bool {
 
 func (m *ui) updateFlash(layout paneLayout) {
 	s := m.flash
-	previous := make(map[flashID]string, len(s.labels))
+	previous := make(map[flashID]string, len(s.targets))
 	for _, result := range s.targets {
-		previous[result.id] = s.labels[result.flashTarget]
+		previous[result.id] = result.label
 	}
 	s.targets = s.targets[:0]
-	clear(s.labels)
+	clear(s.byRow)
 	if s.query == "" {
 		return
 	}
@@ -111,13 +114,16 @@ func (m *ui) updateFlash(layout paneLayout) {
 		if width == 0 {
 			width = m.width
 		}
-		if width > 4 { // chat marker uses four cells
+		if width > chatMarkerWidth {
 			for row := range layout.bodyHeight {
 				i := m.chatIndexAt(m.chatTop + row)
 				if i >= 0 && i < len(m.chats) {
-					name := ansi.Truncate(chatLabel(m.chats[i], m.chats), width-4, "")
-					if len(flashMatches(pattern, name, &blocked)) > 0 {
-						s.targets = append(s.targets, flashResult{flashTarget{uiChats, i}, flashID{focus: uiChats, item: m.chats[i].ID}})
+					name := ansi.Truncate(chatLabel(m.chats[i], m.chats), width-chatMarkerWidth, "")
+					if spans := flashMatches(pattern, name, &blocked); len(spans) > 0 {
+						s.targets = append(s.targets, flashResult{
+							flashTarget: flashTarget{uiChats, i}, id: flashID{focus: uiChats, item: m.chats[i].ID},
+							jump: i, end: spans[0][1],
+						})
 					}
 				}
 			}
@@ -127,6 +133,9 @@ func (m *ui) updateFlash(layout paneLayout) {
 		m.matchVisibleHistory(pattern, layout.historyHeight, &blocked)
 	}
 	s.assignLabels(blocked, previous)
+	for i, result := range s.targets {
+		s.byRow[result.flashTarget] = i
+	}
 }
 
 func (s *flashSearch) assignLabels(blocked [26]bool, previous map[flashID]string) {
@@ -156,10 +165,11 @@ func (s *flashSearch) assignLabels(blocked [26]bool, previous map[flashID]string
 	}
 	// Reserve reusable labels before assigning any new ones.
 	used := make(map[string]bool, len(s.targets))
-	for _, result := range s.targets {
+	for i := range s.targets {
+		result := &s.targets[i]
 		old := previous[result.id]
 		if len(old) == labelWidth && !blocked[old[0]-'a'] && !used[old] {
-			s.labels[result.flashTarget] = old
+			result.label = old
 			used[old] = true
 			if strings.HasPrefix(old, pending) {
 				s.keys = pending
@@ -168,8 +178,9 @@ func (s *flashSearch) assignLabels(blocked [26]bool, previous map[flashID]string
 	}
 	label := make([]byte, labelWidth)
 	next := 0
-	for _, result := range s.targets {
-		if s.labels[result.flashTarget] != "" {
+	for i := range s.targets {
+		result := &s.targets[i]
+		if result.label != "" {
 			continue
 		}
 		for {
@@ -181,7 +192,7 @@ func (s *flashSearch) assignLabels(blocked [26]bool, previous map[flashID]string
 			}
 			label[0] = first[i]
 			if !used[string(label)] {
-				s.labels[result.flashTarget] = string(label)
+				result.label = string(label)
 				break
 			}
 		}
@@ -252,38 +263,85 @@ func (m *ui) matchVisibleHistory(pattern *regexp.Regexp, height int, blocked *[2
 			if last >= 0 && line.sameItem(m.rows[last]) {
 				break
 			}
-			row := i
+			first, labelRow, labelEnd := i, i, span[1]
 			if j > i+1 {
 				start, end := line.searchStart+span[0], line.searchStart+span[1]
-				for row+1 < j && m.rows[row].searchStart+len(m.rows[row].text) <= start {
-					row++
+				first = -1
+				for row := i; row < j && m.rows[row].searchStart < end; row++ {
+					part := m.rows[row]
+					if part.text == "" || part.searchStart+len(part.text) <= start {
+						continue
+					}
+					if first < 0 {
+						first = row
+					}
+					labelRow, labelEnd = row, min(end-part.searchStart, len(part.text))
 				}
-				if m.rows[row].searchStart >= end {
+				if first < 0 {
 					continue // whitespace discarded by wrapping
 				}
 			}
 			id := flashID{uiHistory, m.messages[line.messageIndex].ID, line.attachmentIndex, line.linkNumber}
-			m.flash.targets = append(m.flash.targets, flashResult{flashTarget{uiHistory, row}, id})
-			last = row
+			m.flash.targets = append(m.flash.targets, flashResult{
+				flashTarget: flashTarget{uiHistory, labelRow}, id: id, jump: first, end: labelEnd,
+			})
+			last = first
 			break
 		}
 		i = j
 	}
 }
 
-func (s *flashSearch) mark(target flashTarget, mark string) string {
+func (s *flashSearch) overlay(target flashTarget, text string, width int) string {
 	if s == nil {
-		return mark
+		return text
 	}
-	label := s.labels[target]
+	i, ok := s.byRow[target]
+	if !ok {
+		return text
+	}
+	result := s.targets[i]
+	label := result.label
 	if label == "" || !strings.HasPrefix(label, s.keys) {
-		return mark
+		return text
 	}
-	styled := "\x1b[1;7m" + label + "\x1b[22;27m"
-	if len(label) == 1 && mark[0] == '>' {
-		return mark[:1] + styled + mark[2:]
+	text = ansi.Truncate(text, width, "")
+	cells := ansi.StringWidth(text)
+	if cells < len(label) {
+		// A very short row can show only the next keys that will fit.
+		start := len(s.keys)
+		label = label[start:min(start+cells, len(label))]
 	}
-	return styled + ansi.TruncateLeft(mark, len(label), "")
+	if label == "" {
+		return text
+	}
+	g := uniseg.NewGraphemes(text)
+	left := 0
+	for g.Next() {
+		left += ansi.StringWidth(g.Str())
+		if _, end := g.Positions(); end >= result.end {
+			break
+		}
+	}
+	if left+len(label) > cells {
+		left = max(0, left-len(label))
+	}
+	right := left + len(label)
+	// Replace whole graphemes, padding any uncovered cells of a wide glyph.
+	g.Reset()
+	cell, start, end, padLeft, padRight := 0, 0, 0, left, 0
+	for g.Next() {
+		_, end = g.Positions()
+		cell += ansi.StringWidth(g.Str())
+		if cell <= left {
+			start, padLeft = end, left-cell
+		}
+		if cell >= right {
+			padRight = cell - right
+			break
+		}
+	}
+	return text[:start] + strings.Repeat(" ", padLeft) + "\x1b[1;7m" + label + "\x1b[22;27m" + strings.Repeat(" ", padRight) + text[end:]
 }
 
 func (s *flashSearch) prompt(width int) string {

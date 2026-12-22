@@ -433,7 +433,7 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if !k.Paste && (key == "s" || key == "S") && m.search == nil && m.newChat == nil &&
 			(m.focus == uiChats || m.focus == uiHistory) {
-			m.flash = &flashSearch{labels: make(map[flashTarget]string)}
+			m.flash = &flashSearch{byRow: make(map[flashTarget]int)}
 			return m, nil
 		}
 		if key == "esc" && m.search == nil && m.focus != uiReact && m.height >= 2 {
@@ -1800,7 +1800,10 @@ func (m *ui) historyWidth() int {
 	return m.width
 }
 
-const historyMarkerWidth = 2
+const (
+	chatMarkerWidth    = 4
+	historyMarkerWidth = 2
+)
 
 func (m *ui) historyBlockWidth() int {
 	width := m.historyWidth()
@@ -1987,16 +1990,16 @@ func (m *ui) chatLine(row int) string {
 	c := m.chats[index]
 	name := chatLabel(c, m.chats)
 	mark := chatMarker(index == selected, m.chatUnread(c))
+	width := m.sidebarWidth()
+	if width == 0 {
+		width = m.width
+	}
 	if m.search != nil && m.focus == uiChats {
 		if label, ok := m.search.chatLabels[index]; ok {
-			width := m.sidebarWidth()
-			if width == 0 {
-				width = m.width
-			}
-			name = m.search.highlight(index, label, width-ansi.StringWidth(mark))
+			name = m.search.highlight(index, label, width-chatMarkerWidth)
 		}
 	}
-	return m.flash.mark(flashTarget{uiChats, index}, mark) + name
+	return mark + m.flash.overlay(flashTarget{uiChats, index}, name, width-chatMarkerWidth)
 }
 
 func (m *ui) historyLine(row int) string {
@@ -2024,7 +2027,7 @@ func (m *ui) historyLine(row int) string {
 	fromMe := true
 	if line.outgoing == nil {
 		selected := m.focus != uiChats && line.sameItem(m.rows[selectedRow])
-		mark = m.flash.mark(flashTarget{uiHistory, index}, marker(selected))
+		mark = marker(selected)
 		fromMe = m.messages[line.messageIndex].FromMe
 	} else if line.outgoingGUID() == "" {
 		dot = "◌"
@@ -2038,7 +2041,8 @@ func (m *ui) historyLine(row int) string {
 	if textWidth := blockWidth - ansi.StringWidth(mark); m.search != nil && m.focus == uiHistory && textWidth > 0 {
 		content = mark + m.search.highlight(index, line.text, textWidth)
 	} else {
-		content = ansi.Truncate(mark+line.text, blockWidth, "")
+		text := m.flash.overlay(flashTarget{uiHistory, index}, line.text, textWidth)
+		content = ansi.Truncate(mark+text, blockWidth, "")
 	}
 	cells := ansi.StringWidth(content)
 	if line.alignBlock {
