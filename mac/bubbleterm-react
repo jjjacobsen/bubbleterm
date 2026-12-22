@@ -883,15 +883,19 @@ function withTargetMenu(target, itemID, mode, useItem, prepare) {
 
 function react(args) {
     const mode = ['--check', '--dry-run'].includes(args[0]) ? args.shift() : null;
+    const expected = args[0] === '--target' ? args.splice(0, 3) : null;
     const [chat, guid, kind, option, filename] = args;
     const removing = kind === 'remove';
     const reaction = tapbacks.findIndex(entry => entry[0] === kind);
     if ((args.length !== 3 && !(args.length === 5 && option === '--attachment' && filename)) ||
         !/^[1-9][0-9]{0,18}$/.test(chat) || (chat.length === 19 && chat > '9223372036854775807') || !guid ||
         (!removing && reaction < 0)) {
-        throw new Error('Usage: bubbleterm-react [--check|--dry-run] CHAT_ID MESSAGE_GUID love|like|dislike|laugh|emphasis|question|remove [--attachment FILENAME]');
+        throw new Error('Usage: bubbleterm-react [--check|--dry-run] [--target CHAT_GUID PART] CHAT_ID MESSAGE_GUID love|like|dislike|laugh|emphasis|question|remove [--attachment FILENAME]');
     }
     const target = resolveTarget(chat, sqlQuote(guid), filename, true);
+    if (expected && (target.chatGUID !== expected[1] || String(target.part) !== expected[2])) {
+        throw new Error('The chat or selected message part does not match');
+    }
     if (!removing && mode) return withTargetMenu(target, tapbacks[reaction][1], mode, () => 'Tapback target verified. No reaction sent.');
     if (removing && !target.kind && target.parts !== target.part + 1) {
         throw new Error('Cannot isolate the selected text part');
@@ -1057,16 +1061,15 @@ function prepareReply(context) {
     if (!normal || !emptyComposer(normal)) throw new Error('Cannot verify an empty iMessage composer before opening the thread');
 }
 
-function reply(args) {
-    const dryRun = args[0] === '--dry-run';
-    if (dryRun) args.shift();
-    const [chat, guid, text] = args;
-    if (args.length !== 3 || !/^[1-9][0-9]{0,18}$/.test(chat) || (chat.length === 19 && chat > '9223372036854775807') ||
-        !guid || !text.trim() || /[\x00\ufffc]/.test(text)) {
-        throw new Error('Usage: bubbleterm-reply [--dry-run] CHAT_ID MESSAGE_GUID TEXT');
+function reply(args, dryRun, markDispatched) {
+    const [chat, chatGUID, guid, text] = args;
+    if (args.length !== 4 || !/^[1-9][0-9]{0,18}$/.test(chat) || (chat.length === 19 && chat > '9223372036854775807') ||
+        !chatGUID || !guid || !text.trim() || /[\x00\ufffc]/.test(text)) {
+        throw new Error('Usage: bubbleterm-reply [--dry-run] CHAT_ID CHAT_GUID MESSAGE_GUID TEXT');
     }
     const origin = sqlQuote(guid);
     const target = resolveTarget(chat, origin);
+    if (target.chatGUID !== chatGUID) throw new Error('The reply target is no longer in the selected chat');
     if (target.service !== 'iMessage' || target.chatService !== 'iMessage') throw new Error('Only iMessage threads are supported');
     if (target.origin || target.parts !== target.part + 1) throw new Error('Cannot isolate a replyable thread origin');
     if (dryRun) return withTargetMenu(target, 'reply…', '--dry-run');
@@ -1107,38 +1110,45 @@ function reply(args) {
         throw new Error('Reply composer or text changed. Check Messages for an unsent draft');
     }
     // Messages sends on Return. Post once to its PID, never to the global event stream.
-    try {
-        postKey(context.pid, submit);
-        const needle = sqlQuote(text);
-        const recorded = waitFor(() => {
-            const rows = query(`
-                SELECT m.guid, m.service, m.text, hex(m.attributedBody) AS body,
-                       m.thread_originator_guid AS origin, m.thread_originator_part AS part,
-                       m.is_sent AS sent, m.is_finished AS finished, m.error
-                FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID
-                WHERE m.ROWID > ${after} AND j.chat_id = ${chat} AND m.is_from_me = 1
-                  AND COALESCE(m.associated_message_type, 0) = 0
-                  AND (m.thread_originator_guid COLLATE BINARY = ${origin} OR m.text COLLATE BINARY = ${needle}
-                    OR instr(m.attributedBody, CAST(${needle} AS BLOB)) > 0)`)
-                .filter(row => row.origin === guid || messageText(row) === text);
-            if (rows.length > 1) throw new Error('More than one outgoing message matches the reply');
-            const [row] = rows;
-            if (!row) return null;
-            if (row.error) throw new Error('Messages reported a send error');
-            if (!row.sent || !row.finished) return null;
-            if (row.service !== 'iMessage' || row.origin !== guid || row.part !== part || messageText(row) !== text) {
-                throw new Error('The outgoing message did not match the exact iMessage thread and text');
-            }
-            return row.guid;
-        }, 10);
-        if (!recorded) throw new Error('No matching sent iMessage reply was recorded');
-        return recorded;
-    } catch (error) {
-        throw new Error(error.message + '. Check Messages before retrying');
-    }
+    markDispatched();
+    postKey(context.pid, submit);
+    const needle = sqlQuote(text);
+    const recorded = waitFor(() => {
+        const rows = query(`
+            SELECT m.guid, m.service, m.text, hex(m.attributedBody) AS body,
+                   m.thread_originator_guid AS origin, m.thread_originator_part AS part,
+                   m.is_sent AS sent, m.is_finished AS finished, m.error,
+                   (SELECT count(*) FROM chat_message_join WHERE message_id = m.ROWID) = 1
+                       AND NOT EXISTS (SELECT 1 FROM message_attachment_join WHERE message_id = m.ROWID) AS exact
+            FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id
+            WHERE m.ROWID > ${after} AND j.chat_id = ${chat} AND c.guid COLLATE BINARY = ${sqlQuote(chatGUID)} AND m.is_from_me = 1
+              AND COALESCE(m.associated_message_type, 0) = 0
+              AND (m.thread_originator_guid COLLATE BINARY = ${origin} OR m.text COLLATE BINARY = ${needle}
+                OR instr(m.attributedBody, CAST(${needle} AS BLOB)) > 0)`)
+            .filter(row => row.origin === guid || messageText(row) === text);
+        if (rows.length > 1) throw new Error('More than one outgoing message matches the reply');
+        const [row] = rows;
+        if (!row) return null;
+        if (row.error) throw new Error('Messages reported a send error');
+        if (!row.sent || !row.finished) return null;
+        if (!row.exact || row.service !== 'iMessage' || row.origin !== guid || row.part !== part || messageText(row) !== text) {
+            throw new Error('The outgoing message did not match the exact iMessage thread and text');
+        }
+        return row.guid;
+    }, 10);
+    if (!recorded) throw new Error('No matching sent iMessage reply was recorded');
+    return recorded;
 }
 
 function run(args) {
-    return args.shift() === 'bubbleterm-reply' ? reply(args) : react(args);
+    if (args.shift() !== 'bubbleterm-reply') return react(args);
+    if (args[0] === '--dry-run') return reply(args.slice(1), true);
+    let status = 'not_started';
+    try {
+        const guid = reply(args, false, () => { status = 'unknown'; });
+        return JSON.stringify({ status: 'sent', guid });
+    } catch (error) {
+        return JSON.stringify({ status, error: error.message });
+    }
 }
 JXA

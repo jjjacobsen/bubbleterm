@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,63 +12,75 @@ import (
 	"syscall"
 )
 
-var (
-	errUploadFailed  = errors.New("attachment upload failed")
-	errSendUncertain = errors.New("attachment send outcome unknown. Check Messages before retrying")
-)
-
-func (b backend) sendFile(id int, text string, a draftFile, progress func(int64)) error {
-	if strings.ContainsRune(text, '\x00') {
-		return fmt.Errorf("%w: message text contains a NUL byte", errUploadFailed)
+func (b backend) sendFile(id int, chatGUID, caption string, file draftFile, progress func(int64)) (captionGUID, fileGUID string, err error) {
+	if strings.ContainsRune(caption, '\x00') {
+		return "", "", errors.New("attachment caption contains a NUL byte")
 	}
-	s, tmp, err := b.uploadFile(a, progress)
+	target, err := b.resolveSendTarget(id, chatGUID)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errUploadFailed, err)
+		return "", "", err
 	}
-
-	// imsg copies the file into its own Messages staging directory before dispatch.
-	// Remove only our source, and only after imsg exits. Leave its copy for Messages.
-	remote := "tmp=" + shellQuote(tmp) + `
-trap '/bin/rm -rf "$tmp"' EXIT
-` + imsgPath + fmt.Sprintf(`imsg send --chat-id %d --file "$tmp"/`, id) + shellQuote(a.Name)
-	if text != "" {
-		remote += " " + shellQuote("--text="+text)
+	dir, digest, err := b.uploadFile(file, progress)
+	if err != nil {
+		return "", "", fmt.Errorf("attachment upload failed: %w", err)
 	}
-	cmd := s.ssh(s.ctx, "--", b.host, "/bin/sh -c "+shellQuote(remote))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		// The SSH channel can fail after Messages accepts the send. Do not repeat it.
-		return fmt.Errorf("%w: %w", errSendUncertain, remoteError("imsg send", err, stderr.Bytes()))
+	filename := path.Join(dir, file.Name)
+	var attempted bool
+	defer func() {
+		// Messages may still read the staged file after it accepts the send.
+		if !attempted {
+			command := "/bin/rm -f " + shellQuote(filename) + " && exec /bin/rmdir " + shellQuote(dir)
+			err = errors.Join(err, b.runTo("remove unsent staged attachment", command, io.Discard, readTimeout))
+		}
+	}()
+	guard, err := b.reserveSend("attachment", chatGUID, digest)
+	if err != nil {
+		return "", "", err
 	}
-	return nil
+	var captionErr error
+	if caption != "" {
+		captionGUID, captionErr = b.send(id, chatGUID, caption)
+		if captionGUID == "" {
+			return "", "", errors.Join(fmt.Errorf("attachment not sent: %w", captionErr), releaseSend(guard))
+		}
+	}
+	relative := "~/Library/Messages/Attachments/" + path.Join(path.Base(dir), file.Name)
+	match := sendReceiptMatch{filter: fmt.Sprintf(`EXISTS (
+SELECT 1 FROM message_attachment_join j JOIN attachment a ON a.ROWID = j.attachment_id
+WHERE j.message_id = m.ROWID AND a.filename COLLATE BINARY IN (%s, %s))`, sqlText(filename), sqlText(relative))}
+	fileGUID, attempted, err = b.dispatchSend(id, chatGUID, target, "", filename, guard, match)
+	if err != nil {
+		err = fmt.Errorf("send attachment: %w", err)
+	}
+	return captionGUID, fileGUID, errors.Join(captionErr, err)
 }
 
-func (b backend) uploadFile(a draftFile, progress func(int64)) (*sshSession, string, error) {
+func (b backend) uploadFile(a draftFile, progress func(int64)) (string, string, error) {
 	if a.Name == "" || a.Name == "." || a.Name == ".." || strings.ContainsAny(a.Name, "/\x00\r\n") {
-		return nil, "", errors.New("invalid attachment name")
+		return "", "", errors.New("invalid attachment name")
 	}
 	// O_NONBLOCK lets Stat reject a FIFO without waiting for a writer.
 	f, err := os.OpenFile(a.Path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, "", err
+		return "", "", err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, "", err
+		return "", "", err
 	}
 	if !info.Mode().IsRegular() || info.Size() != a.Size {
-		return nil, "", errors.New("attachment is not a regular file of the selected size")
+		return "", "", errors.New("attachment is not a regular file of the selected size")
 	}
 
 	s, err := b.open()
 	if err != nil {
-		return nil, "", err
+		return "", "", err
 	}
 	remote := `umask 077
-# imsg rejects source paths with symlink components, such as /var on macOS.
-cd -P "${TMPDIR:-/tmp}" || exit 1
+# Messages needs a readable source inside its attachment staging directory.
+/bin/mkdir -p "$HOME/Library/Messages/Attachments" || exit 1
+cd -P "$HOME/Library/Messages/Attachments" || exit 1
 tmp=$(/usr/bin/mktemp -d "$PWD/bubbleterm-upload.XXXXXXXX") || exit 1
 trap '/bin/rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -79,16 +92,17 @@ printf '%s\n' "$tmp" || exit 1
 trap - EXIT`
 	cmd := s.ssh(s.ctx, "--", b.host, "/bin/sh -c "+shellQuote(remote))
 	var stdout, stderr bytes.Buffer
-	cmd.Stdin = &uploadReader{Reader: io.LimitReader(f, a.Size+1), progress: progress}
+	digest := sha256.New()
+	cmd.Stdin = &uploadReader{Reader: io.TeeReader(io.LimitReader(f, a.Size+1), digest), progress: progress}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, "", remoteError("stream attachment", err, stderr.Bytes())
+		return "", "", remoteError("stream attachment", err, stderr.Bytes())
 	}
 	tmp := strings.TrimSuffix(stdout.String(), "\n")
 	if !path.IsAbs(tmp) || path.Clean(tmp) != tmp || !strings.HasPrefix(path.Base(tmp), "bubbleterm-upload.") || strings.ContainsAny(tmp, "\x00\r\n") {
-		return nil, "", errors.New("invalid remote upload path")
+		return "", "", errors.New("invalid remote upload path")
 	}
-	return s, tmp, nil
+	return tmp, fmt.Sprintf("%x", digest.Sum(nil)), nil
 }
 
 type uploadReader struct {

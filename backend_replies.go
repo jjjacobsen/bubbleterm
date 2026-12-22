@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const historyThreadsQuery = `
@@ -68,7 +71,39 @@ func (b backend) loadHistoryThreads(rows []message) error {
 	return nil
 }
 
-func (b backend) reply(id int, guid, text string) error {
-	command := fmt.Sprintf(`exec "$HOME/.local/bin/bubbleterm-reply" %d %s %s`, id, shellQuote(guid), shellQuote(text))
-	return b.run("send reply", command)
+func (b backend) reply(id int, chatGUID, originGUID, text string) (string, error) {
+	if chatGUID == "" || originGUID == "" {
+		return "", errors.New("selected reply has no chat or message GUID")
+	}
+	if strings.TrimSpace(text) == "" || strings.ContainsAny(text, "\x00\ufffc") {
+		return "", errors.New("enter a non-empty reply without NUL bytes or attachment placeholders")
+	}
+	if _, err := b.open(); err != nil {
+		return "", err
+	}
+	guard, err := b.reserveSend("reply", chatGUID, originGUID, text)
+	if err != nil {
+		return "", err
+	}
+	command := fmt.Sprintf(`exec "$HOME/.local/bin/bubbleterm-reply" %d %s %s %s`, id, shellQuote(chatGUID), shellQuote(originGUID), shellQuote(text))
+	var out bytes.Buffer
+	if err := b.runTo("send reply", command, &out, 90*time.Second); err != nil {
+		return "", fmt.Errorf("%w: %w", errSendOutcomeUnknown, err)
+	}
+	var receipt struct {
+		Status, GUID, Error string
+	}
+	if err := json.Unmarshal(out.Bytes(), &receipt); err != nil {
+		return "", fmt.Errorf("%w: decode reply receipt: %w", errSendOutcomeUnknown, err)
+	}
+	switch {
+	case receipt.Status == "sent" && receipt.GUID != "" && receipt.Error == "":
+		return receipt.GUID, releaseSend(guard)
+	case receipt.Status == "not_started" && receipt.GUID == "" && receipt.Error != "":
+		return "", errors.Join(errors.New(receipt.Error), releaseSend(guard))
+	case receipt.Status == "unknown" && receipt.Error != "":
+		return "", fmt.Errorf("%w: %s", errSendOutcomeUnknown, receipt.Error)
+	default:
+		return "", fmt.Errorf("%w: invalid reply receipt", errSendOutcomeUnknown)
+	}
 }
