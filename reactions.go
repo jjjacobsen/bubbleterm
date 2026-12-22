@@ -110,7 +110,7 @@ func (m *ui) finishReaction(err error) tea.Cmd {
 		if item := m.reactionMessage(target); item != nil {
 			item.setOwnReaction(target.part, reactionEvent{Kind: reaction.kind})
 		}
-		m.queueRead(readRequest{id: target.chatID, action: fmt.Sprintf("reacted in chat %d, but could not mark it read", target.chatID), quiet: true})
+		m.queueRead(readTarget{target.chatID, target.chatGUID}, fmt.Sprintf("reacted in chat %d, but could not mark it read", target.chatID))
 	} else {
 		// The Mac may have applied the action. Do not dispatch dependent changes.
 		m.pendingOutgoing = slices.DeleteFunc(m.pendingOutgoing, func(action outgoingAction) bool {

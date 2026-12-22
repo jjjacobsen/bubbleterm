@@ -10,10 +10,27 @@ import (
 
 const queryMessagesDB = `exec /usr/bin/sqlite3 -batch -bail -readonly -init /dev/null -json "$HOME/Library/Messages/chat.db" `
 
+type readTarget struct {
+	id   int
+	guid string
+}
+
+func (c chat) readTarget() readTarget { return readTarget{c.ID, c.GUID} }
+
+type unreadPosition struct {
+	RowID int64 `json:"row_id"`
+	Date  int64 `json:"date"`
+}
+
+func (p unreadPosition) covers(other unreadPosition) bool {
+	return p.RowID >= other.RowID && p.Date >= other.Date
+}
+
+type unreadPositions map[readTarget]unreadPosition
+
 // imsg counts older unread rows too. Use the chat's read position and the
 // local unread-message index predicates. Tapbacks can count as unread.
-const unreadChatsQuery = `
-SELECT DISTINCT c.ROWID AS id
+const unreadMessages = `
 FROM message m
 JOIN chat_message_join j ON j.message_id = m.ROWID
 JOIN chat c ON c.ROWID = j.chat_id
@@ -21,22 +38,28 @@ WHERE m.is_read = 0 AND m.is_from_me = 0 AND m.item_type = 0
   AND m.is_finished = 1 AND m.is_system_message = 0 AND j.filter_action = 0
   AND m.date > c.last_read_message_timestamp`
 
-func (b backend) unreadChats() (map[int]bool, error) {
+const unreadChatsQuery = `
+SELECT c.ROWID AS id, c.guid, MAX(m.ROWID) AS row_id, MAX(m.date) AS date` + unreadMessages + `
+GROUP BY c.ROWID`
+
+func (b backend) unreadChats() (unreadPositions, error) {
 	out, err := b.read("read unread state", queryMessagesDB+shellQuote(unreadChatsQuery))
 	if err != nil {
 		return nil, err
 	}
 	var rows []struct {
-		ID int `json:"id"`
+		ID   int    `json:"id"`
+		GUID string `json:"guid"`
+		unreadPosition
 	}
 	if len(out) > 0 {
 		if err := json.Unmarshal(out, &rows); err != nil {
 			return nil, fmt.Errorf("decode unread state: %w", err)
 		}
 	}
-	unread := make(map[int]bool, len(rows))
+	unread := make(unreadPositions, len(rows))
 	for _, row := range rows {
-		unread[row.ID] = true
+		unread[readTarget{row.ID, row.GUID}] = row.unreadPosition
 	}
 	return unread, nil
 }
@@ -44,7 +67,10 @@ func (b backend) unreadChats() (map[int]bool, error) {
 // groupid addresses groups, not a direct chat's phone number or email.
 // Link to a message that belongs only to the requested direct chat.
 const viewChatQuery = `
-SELECT target.guid,
+WITH unread AS (
+  SELECT m.ROWID AS row_id, m.date` + unreadMessages + ` AND c.ROWID = %d
+)
+SELECT
        CASE WHEN target.style = 45 THEN (
          SELECT m.guid FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
          WHERE j.chat_id = target.ROWID AND j.filter_action = 0
@@ -57,40 +83,53 @@ SELECT target.guid,
        CASE WHEN target.style = 43 AND NOT EXISTS (SELECT 1 FROM chat other
             WHERE other.ROWID <> target.ROWID AND other.chat_identifier = target.chat_identifier COLLATE NOCASE)
             THEN target.chat_identifier END AS group_route,
-       EXISTS (` + unreadChatsQuery + ` AND c.ROWID = target.ROWID) AS unread
-FROM chat AS target WHERE target.ROWID = %d AND target.guid <> ''`
+       COALESCE((SELECT MAX(row_id) FROM unread), 0) AS row_id,
+       COALESCE((SELECT MAX(date) FROM unread), 0) AS date,
+       EXISTS (SELECT 1 FROM unread WHERE row_id <= %d AND date <= %d) AS requested_unread
+FROM chat AS target WHERE target.ROWID = %d AND target.guid COLLATE BINARY = %s AND target.guid <> ''`
 
-func (b backend) viewChat(id int) error {
-	out, err := b.read("resolve Messages chat", queryMessagesDB+shellQuote(fmt.Sprintf(viewChatQuery, id)))
+func (b backend) viewChat(target readTarget, through unreadPosition) (unreadPosition, error) {
+	guid := sqlText(target.guid)
+	query := fmt.Sprintf(viewChatQuery, target.id, through.RowID, through.Date, target.id, guid)
+	out, err := b.read("resolve Messages chat", queryMessagesDB+shellQuote(query))
 	if err != nil {
-		return err
-	}
-	if len(out) == 0 {
-		return fmt.Errorf("chat %d has no Messages GUID", id)
+		return unreadPosition{}, err
 	}
 	var rows []struct {
-		GUID        string `json:"guid"`
-		MessageGUID string `json:"message_guid"`
-		GroupRoute  string `json:"group_route"`
-		Unread      int    `json:"unread"`
+		MessageGUID     string `json:"message_guid"`
+		GroupRoute      string `json:"group_route"`
+		RequestedUnread int    `json:"requested_unread"`
+		unreadPosition
 	}
-	if err := json.Unmarshal(out, &rows); err != nil {
-		return fmt.Errorf("decode Messages chat: %w", err)
+	if len(out) > 0 {
+		if err := json.Unmarshal(out, &rows); err != nil {
+			return unreadPosition{}, fmt.Errorf("decode Messages chat: %w", err)
+		}
 	}
-	target := rows[0]
-	if target.Unread == 0 {
-		return nil
+	if len(rows) != 1 {
+		return unreadPosition{}, fmt.Errorf("cannot verify the Messages GUID for chat %d", target.id)
+	}
+	current := rows[0]
+	if through.RowID == 0 {
+		through = current.unreadPosition
+	} else if current.RequestedUnread == 0 {
+		return through, nil
+	} else if !through.covers(current.unreadPosition) {
+		return unreadPosition{}, errors.New("new unread messages arrived. Press m to mark them read")
+	}
+	if through.RowID == 0 {
+		return through, nil
 	}
 
-	check := "SELECT EXISTS (" + unreadChatsQuery + ` AND c.ROWID = target.ROWID)
+	check := `SELECT EXISTS (SELECT 1` + unreadMessages + ` AND c.ROWID = target.ROWID AND m.ROWID <= %d AND m.date <= %d)
 FROM chat AS target WHERE target.ROWID = %d AND target.guid COLLATE BINARY = %s`
-	command := `detail=$(/usr/bin/osascript -l JavaScript - ` + shellQuote(target.GUID) + " " + shellQuote(target.MessageGUID) + " " + shellQuote(target.GroupRoute) + ` <<'JXA'
+	command := `detail=$(/usr/bin/osascript -l JavaScript - ` + shellQuote(target.guid) + " " + shellQuote(current.MessageGUID) + " " + shellQuote(current.GroupRoute) + ` <<'JXA'
 ` + markChatReadAX + `
 JXA
 ) || failed=1
 for n in 0 1 2 3 4 5; do
   [ "$n" = 0 ] || /bin/sleep 1
-  state=$(/usr/bin/sqlite3 -batch -bail -readonly -init /dev/null "$HOME/Library/Messages/chat.db" ` + shellQuote(fmt.Sprintf(check, id, sqlText(target.GUID))) + `) || exit 1
+  state=$(/usr/bin/sqlite3 -batch -bail -readonly -init /dev/null "$HOME/Library/Messages/chat.db" ` + shellQuote(fmt.Sprintf(check, through.RowID, through.Date, target.id, guid)) + `) || exit 1
   case "$state" in
     0) exit 0 ;;
     '') printf '%s\n' 'Messages no longer has this chat.'; exit 0 ;;
@@ -100,12 +139,12 @@ done
 printf '%s\n' "${detail:-Messages still reports this chat as unread after Mark as Read.}"`
 	var result bytes.Buffer
 	if err := b.runTo("mark chat read", "/bin/sh -c "+shellQuote(command), &result, 0); err != nil {
-		return err
+		return unreadPosition{}, err
 	}
 	if detail := strings.TrimSpace(result.String()); detail != "" {
-		return errors.New(detail)
+		return unreadPosition{}, errors.New(detail)
 	}
-	return nil
+	return through, nil
 }
 
 const markChatReadAX = `

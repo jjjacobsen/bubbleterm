@@ -53,7 +53,7 @@ func (m *ui) queueSend(key draftKey, draft *messageDraft, body string) {
 }
 
 func (m *ui) outgoingBusy() bool {
-	return m.writing || m.reacting != nil || m.viewing.id != 0
+	return m.writing || m.reacting != nil || m.viewing.target.id != 0
 }
 
 func (m *ui) startNextOutgoing() tea.Cmd {
@@ -98,7 +98,7 @@ func (m *ui) finishSend(msg sendFinished) tea.Cmd {
 		send.file.Temporary = false
 	}
 	if msg.guid != "" || msg.fileGUID != "" {
-		m.queueRead(readRequest{id: send.key.chatID, action: fmt.Sprintf("message sent to chat %d, but could not mark it read", send.key.chatID)})
+		m.queueRead(readTarget{send.key.chatID, send.key.chatGUID}, fmt.Sprintf("message sent to chat %d, but could not mark it read", send.key.chatID))
 	}
 	if msg.err != nil {
 		m.actionErr = fmt.Errorf("chat %d: %w", send.key.chatID, msg.err)

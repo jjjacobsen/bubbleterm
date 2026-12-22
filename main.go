@@ -36,7 +36,7 @@ const (
 
 type chatsLoaded struct {
 	chats  []chat
-	unread map[int]bool
+	unread unreadPositions
 	err    error
 }
 
@@ -48,12 +48,25 @@ type historyLoaded struct {
 }
 
 type readRequest struct {
-	id     int
-	action string
-	quiet  bool
+	target  readTarget
+	through unreadPosition
+	action  string
 }
 
-type chatViewed struct{ err error }
+type readConfirmation struct {
+	through       unreadPosition
+	chatsRevision int
+}
+
+type chatViewed struct {
+	through unreadPosition
+	err     error
+}
+
+type readFailure struct {
+	target readTarget
+	err    error
+}
 
 type draftKey struct {
 	chatID   int
@@ -178,7 +191,9 @@ type ui struct {
 	focus                           int
 	pins, hidden                    *chatStore
 	latestChats, chats              []chat
-	unreadChats                     map[int]bool
+	unreadChats                     unreadPositions
+	chatsRevision                   int
+	confirmedReads                  map[readTarget]readConfirmation
 	historyChat                     chat   // independent of the chat list cursor
 	directoryChat                   *chat  // keep a chat opened outside the recent list
 	restoredChats                   []chat // keep older unhidden chats available for this session
@@ -188,7 +203,7 @@ type ui struct {
 	viewPending                     int // chat ID of a pending open
 	viewing                         readRequest
 	queuedReads                     []readRequest
-	viewErr                         error
+	readFailure                     readFailure
 	terminalBlurred                 bool
 	messages                        []message
 	rows                            []historyRow
@@ -328,6 +343,7 @@ func (m *ui) loadChats() tea.Cmd {
 		return nil
 	}
 	m.chatsBusy, m.chatsAgain, m.chatsErr = true, false, nil
+	m.chatsRevision++
 	return func() tea.Msg {
 		chats, unread, err := m.b.chats()
 		return chatsLoaded{chats, unread, err}
@@ -376,7 +392,7 @@ func (m *ui) openSelectedChat(markViewed bool) tea.Cmd {
 
 func (m *ui) clearHistory() {
 	m.historyChat = chat{}
-	m.viewPending, m.viewErr, m.historyAgain = 0, nil, false
+	m.viewPending, m.historyAgain = 0, false
 	m.messages, m.rows, m.historySearch = nil, nil, nil
 	m.deferredSendHistory = nil
 	if !m.searchingChats() {
@@ -617,17 +633,35 @@ func (m *ui) atLatestMessage() bool {
 	return m.hasSelectedMessage() && m.rows[m.rowIndex].messageIndex == len(m.messages)-1
 }
 
+func (m *ui) chatUnread(c chat) bool {
+	target := c.readTarget()
+	position := m.unreadChats[target]
+	if position.RowID == 0 || m.confirmedReads[target].through.covers(position) ||
+		(m.viewing.target == target && m.viewing.through.covers(position)) {
+		return false
+	}
+	return !slices.ContainsFunc(m.queuedReads, func(request readRequest) bool {
+		return request.target == target && request.through.covers(position)
+	})
+}
+
 func (m *ui) requestViewChat() {
 	c := m.historyChat
-	if c.Unread && c.ID != m.viewing.id && (len(m.rows) == 0 || m.atLatestMessage()) {
-		m.viewPending, m.viewErr, m.actionErr = c.ID, nil, nil
+	if m.chatUnread(c) && (len(m.rows) == 0 || m.atLatestMessage()) {
+		m.viewPending, m.actionErr = c.ID, nil
 	}
 }
 
-func (m *ui) queueRead(request readRequest) {
-	if !slices.ContainsFunc(m.queuedReads, func(read readRequest) bool { return read.id == request.id }) {
-		m.queuedReads = append(m.queuedReads, request)
+func (m *ui) queueRead(target readTarget, action string) {
+	request := readRequest{target: target, through: m.unreadChats[target], action: action}
+	if i := slices.IndexFunc(m.queuedReads, func(read readRequest) bool { return read.target == target }); i >= 0 {
+		// An automatic follow-up must not widen an explicit read already in the queue.
+		if action == "" || m.queuedReads[i].action != "" {
+			m.queuedReads[i] = request
+		}
+		return
 	}
+	m.queuedReads = append(m.queuedReads, request)
 }
 
 func (m *ui) maybeViewChat() tea.Cmd {
@@ -638,7 +672,7 @@ func (m *ui) maybeViewChat() tea.Cmd {
 	if len(m.queuedReads) > 0 {
 		request := m.queuedReads[0]
 		m.queuedReads = m.queuedReads[1:]
-		if m.viewPending == request.id {
+		if m.viewPending == request.target.id {
 			m.viewPending = 0
 		}
 		// Only the Mac can tell whether the destination is still unread.
@@ -649,7 +683,7 @@ func (m *ui) maybeViewChat() tea.Cmd {
 		return nil
 	}
 	if m.focus != uiHistory || m.search != nil || m.flash != nil || m.terminalBlurred ||
-		m.historyChat.ID != id || !m.historyChat.Unread || m.historyScrolledAway() ||
+		m.historyChat.ID != id || !m.chatUnread(m.historyChat) || m.historyScrolledAway() ||
 		(len(m.rows) > 0 && !m.atLatestMessage()) {
 		m.viewPending = 0
 		return nil
@@ -662,16 +696,20 @@ func (m *ui) maybeViewChat() tea.Cmd {
 	if m.chatsFailed || m.historyFailed {
 		return nil
 	}
+	target := m.historyChat.readTarget()
 	if !m.atLatestMessage() {
-		m.viewErr = errors.New("latest message is not available")
+		m.readFailure = readFailure{target, fmt.Errorf("could not mark chat %d read: latest message is not available", id)}
 		return nil
 	}
-	return m.markRead(readRequest{id: id})
+	return m.markRead(readRequest{target: target, through: m.unreadChats[target]})
 }
 
 func (m *ui) markRead(request readRequest) tea.Cmd {
 	m.viewing = request
-	return func() tea.Msg { return chatViewed{m.b.viewChat(request.id)} }
+	return func() tea.Msg {
+		through, err := m.b.viewChat(request.target, request.through)
+		return chatViewed{through, err}
+	}
 }
 
 func (m *ui) update(msg tea.Msg) tea.Cmd {
@@ -694,6 +732,11 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		m.chatsBusy, m.chatsErr, m.chatsFailed = false, msg.err, msg.err != nil
 		if msg.err == nil {
 			m.latestChats, m.unreadChats = msg.chats, msg.unread
+			for target, confirmed := range m.confirmedReads {
+				if m.chatsRevision > confirmed.chatsRevision {
+					delete(m.confirmedReads, target)
+				}
+			}
 			if err := m.pins.refresh(m.latestChats); err != nil {
 				m.actionErr = fmt.Errorf("refresh pinned chats: %w", err)
 			}
@@ -728,16 +771,23 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		request := m.viewing
 		m.viewing = readRequest{}
 		if msg.err == nil {
-			if m.directoryChat != nil && m.directoryChat.ID == request.id {
-				m.directoryChat.Unread = false
+			if m.readFailure.target == request.target {
+				m.readFailure = readFailure{}
+			}
+			if msg.through.RowID != 0 {
+				if m.confirmedReads == nil {
+					m.confirmedReads = make(map[readTarget]readConfirmation)
+				}
+				// A refresh already running may still report the old unread state.
+				m.confirmedReads[request.target] = readConfirmation{msg.through, m.chatsRevision}
 			}
 			return m.loadChats()
 		}
-		if request.action != "" {
-			m.actionErr = fmt.Errorf("%s: %w", request.action, msg.err)
-		} else if m.historyChat.ID == request.id && m.historyChat.Unread {
-			m.viewErr = msg.err
+		if request.action == "" {
+			request.action = fmt.Sprintf("could not mark chat %d read", request.target.id)
 		}
+		m.readFailure = readFailure{request.target, fmt.Errorf("%s: %w", request.action, msg.err)}
+		return m.loadChats()
 	case previewLoaded:
 		m.previewsBusy--
 		if msg.err == nil && m.previews[msg.key] == msg.preview {
@@ -853,9 +903,13 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 	id := c.ID
 	if (m.focus == uiChats || m.focus == uiHistory) && (key == "m" || key == "M") && !k.Paste {
 		m.resumeSelection()
-		if c.Unread && !m.outgoingBusy() {
-			m.viewPending, m.viewErr, m.actionErr = 0, nil, nil
-			return m.markRead(readRequest{id: id, action: fmt.Sprintf("could not mark chat %d read", id)})
+		if m.chatUnread(c) {
+			target := c.readTarget()
+			if m.readFailure.target == target {
+				m.readFailure = readFailure{}
+			}
+			m.actionErr = nil
+			m.queueRead(target, "")
 		}
 		return nil
 	}
@@ -1025,9 +1079,6 @@ func (m *ui) reselectChats() {
 	if m.historyChat.ID != 0 {
 		if i := chatIndex(m.chats, m.historyChat.ID); i >= 0 && m.chats[i].GUID == m.historyChat.GUID {
 			m.historyChat = m.chats[i]
-			if !m.historyChat.Unread {
-				m.viewErr = nil
-			}
 		} else {
 			m.clearHistory()
 		}
@@ -1040,7 +1091,6 @@ func (m *ui) rebuildChats() {
 		if i := chatIndex(latest, opened.ID); i >= 0 {
 			*opened = latest[i]
 		} else {
-			opened.Unread = m.unreadChats[opened.ID]
 			latest = append(slices.Clip(latest), *opened)
 		}
 	}
@@ -1051,10 +1101,8 @@ func (m *ui) rebuildChats() {
 			if j >= 0 {
 				m.restoredChats[i] = latest[j]
 			} else {
-				j = len(latest)
 				latest = append(latest, c)
 			}
-			latest[j].Unread = m.unreadChats[c.ID]
 		}
 	}
 	m.chats = m.chats[:0]
@@ -1869,7 +1917,7 @@ func (m *ui) mainView() string {
 	title := "History"
 	if c := m.historyChat; c.ID != 0 {
 		title = chatLabel(c, m.chats)
-		if c.Unread && m.sidebarWidth() == 0 {
+		if m.chatUnread(c) && m.sidebarWidth() == 0 {
 			title = "• " + title
 		}
 	}
@@ -1936,7 +1984,7 @@ func (m *ui) chatLine(row int) string {
 	}
 	c := m.chats[index]
 	name := chatLabel(c, m.chats)
-	mark := chatMarker(index == selected, c.Unread)
+	mark := chatMarker(index == selected, m.chatUnread(c))
 	if m.search != nil && m.focus == uiChats {
 		if label, ok := m.search.chatLabels[index]; ok {
 			width := m.sidebarWidth()
@@ -2082,7 +2130,7 @@ func (m *ui) footerKeys() string {
 			keys += "  Enter Play"
 		case link != "":
 			keys += "  Enter Link"
-		case m.atLatestMessage() && m.historyChat.Unread && m.rows[m.rowIndex].attachmentIndex < 0:
+		case m.atLatestMessage() && m.chatUnread(m.historyChat) && m.rows[m.rowIndex].attachmentIndex < 0:
 			keys += "  Enter Read"
 		}
 		if m.moreHistory {
@@ -2188,6 +2236,8 @@ func (m *ui) footerError() (prefix string, err *error) {
 		}
 	case m.actionErr != nil:
 		return "Error: ", &m.actionErr
+	case m.readFailure.err != nil:
+		return "Error: ", &m.readFailure.err
 	case m.focus == uiHidden:
 	case m.focus == uiCompose && m.drafts[m.composeDraft].inputErr != nil:
 		return "Error: ", &m.drafts[m.composeDraft].inputErr
@@ -2195,8 +2245,6 @@ func (m *ui) footerError() (prefix string, err *error) {
 		return "Chats: ", &m.chatsErr
 	case m.historyErr != nil:
 		return "History: ", &m.historyErr
-	case m.viewErr != nil && m.focus == uiHistory:
-		return "Mark read: ", &m.viewErr
 	case m.watchErr != nil:
 		return "Reconnecting: ", &m.watchErr
 	}
@@ -2220,8 +2268,6 @@ func (m *ui) pendingStatus() string {
 		return fmt.Sprintf("Uploading: %d / %d bytes", m.upload.sent, m.upload.size)
 	case m.focus == uiCompose && m.drafts[m.composeDraft].input != "":
 		return m.drafts[m.composeDraft].input
-	case !m.viewing.quiet && (m.viewing.id != 0 || (m.viewPending != 0 && m.reacting == nil)):
-		return "Waiting for Mac to mark chat read…"
 	case m.historyBusy && m.moreHistory && m.historyLimit > len(m.messages):
 		return "Loading older messages…"
 	case m.writing && m.sending == nil:

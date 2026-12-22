@@ -266,7 +266,7 @@ func (m *ui) finishNewChat(msg newChatStarted) tea.Cmd {
 		s.err = msg.err
 		return nil
 	}
-	m.queueRead(readRequest{id: msg.chat.ID, action: fmt.Sprintf("message sent to chat %d, but could not mark it read", msg.chat.ID)})
+	m.queueRead(msg.chat.readTarget(), fmt.Sprintf("message sent to chat %d, but could not mark it read", msg.chat.ID))
 	return tea.Batch(m.openDirectoryChat(msg.chat), m.loadChats())
 }
 

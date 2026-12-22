@@ -23,7 +23,6 @@ type chat struct {
 	GUID          string    `json:"guid,omitempty"`
 	Name          string    `json:"name"`
 	IsGroup       bool      `json:"is_group"`
-	Unread        bool      `json:"unread"`
 	ContactName   string    `json:"contact_name,omitempty"`
 	Identifier    string    `json:"identifier,omitempty"`
 }
@@ -217,7 +216,7 @@ func readRows[T any](b backend, op, remote string) ([]T, error) {
 	}
 }
 
-func (b backend) chats() ([]chat, map[int]bool, error) {
+func (b backend) chats() ([]chat, unreadPositions, error) {
 	chats, err := readRows[chat](b, "list chats", "chats --limit 100 --json")
 	if err != nil {
 		return nil, nil, err
@@ -228,9 +227,6 @@ func (b backend) chats() ([]chat, map[int]bool, error) {
 	unread, err := b.unreadChats()
 	if err != nil {
 		return nil, nil, err
-	}
-	for i := range chats {
-		chats[i].Unread = unread[chats[i].ID]
 	}
 	return chats, unread, nil
 }

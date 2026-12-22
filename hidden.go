@@ -34,9 +34,7 @@ func (m *ui) toggleHidden(c chat) {
 	m.actionErr = nil
 	if restore && chatIndex(m.latestChats, c.ID) < 0 {
 		if m.directoryChat != nil && m.directoryChat.ID == c.ID {
-			c.Unread = m.directoryChat.Unread
 			*m.directoryChat = c
-			c.Unread = false
 		}
 		if i := chatIndex(m.restoredChats, c.ID); i >= 0 {
 			m.restoredChats[i] = c
@@ -58,7 +56,7 @@ func (m *ui) hiddenView() string {
 			lines = append(lines, "No hidden chats")
 		case i < len(m.hidden.chats):
 			c := m.hidden.chats[i]
-			mark := chatMarker(i == index, m.unreadChats[c.ID])
+			mark := chatMarker(i == index, m.chatUnread(c))
 			name := chatLabel(c, m.hidden.chats)
 			if m.search != nil {
 				if label, ok := m.search.chatLabels[i]; ok {

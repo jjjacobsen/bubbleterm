@@ -81,7 +81,6 @@ func (p *chatStore) toggle(c chat) error {
 	if i := chatIndex(chats, c.ID); i >= 0 {
 		chats = slices.Delete(chats, i, i+1)
 	} else {
-		c.Unread = false
 		chats = append(chats, c)
 	}
 
@@ -92,7 +91,6 @@ func (p *chatStore) refresh(current []chat) error {
 	var chats []chat
 	for _, c := range current {
 		i := chatIndex(p.chats, c.ID)
-		c.Unread = false
 		if i >= 0 && c != p.chats[i] {
 			if chats == nil {
 				chats = slices.Clone(p.chats)
@@ -138,8 +136,6 @@ func (p *chatStore) order(latest []chat) []chat {
 		if current, ok := byID[c.ID]; ok {
 			c = current
 			delete(byID, c.ID)
-		} else {
-			c.Unread = false
 		}
 		ordered = append(ordered, c)
 	}
