@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	chatEntryHeight = 3
-	chatNameRow     = chatEntryHeight / 2
+	chatEntryHeight = 2
+	chatNameRow     = 0
 	chatMarkerWidth = 4
-	avatarWidth     = 6
+	avatarWidth     = 4
 	avatarBatchSize = 24
 )
 
@@ -209,10 +209,7 @@ func (m *ui) chatLine(row int) string {
 func avatarInitials(c chat, line int) string {
 	colors := [...]string{"93;69;139", "43;93;128", "57;105;89", "148;66;95", "133;86;62", "77;85;139"}
 	color := colors[uint(c.ID)%uint(len(colors))]
-	switch line {
-	case 0:
-		return "\x1b[38;2;" + color + "m▄████▄\x1b[39m"
-	case chatNameRow:
+	if line == chatNameRow {
 		words := strings.Fields(chatName(c))
 		initials := "?"
 		if len(words) > 0 {
@@ -223,9 +220,8 @@ func avatarInitials(c chat, line int) string {
 		}
 		left := (avatarWidth - ansi.StringWidth(initials)) / 2
 		return "\x1b[48;2;" + color + "m\x1b[38;2;255;255;255;1m" + strings.Repeat(" ", left) + pad(initials, avatarWidth-left) + "\x1b[22;39;49m"
-	default:
-		return "\x1b[38;2;" + color + "m▀████▀\x1b[39m"
 	}
+	return "\x1b[38;2;" + color + "m▀▀▀▀\x1b[39m"
 }
 
 func avatarInitial(word string) string {
