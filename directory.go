@@ -28,6 +28,42 @@ type directoryChat struct {
 	addresses []string
 }
 
+type contactName struct {
+	Name      string `json:"name"`
+	FirstName string `json:"first_name"`
+}
+
+type contactsByAddress map[string]contactName
+
+func (contacts contactsByAddress) fullNames() map[string]string {
+	names := make(map[string]string, len(contacts))
+	for address, contact := range contacts {
+		names[address] = contact.Name
+	}
+	return names
+}
+
+func (contacts contactsByAddress) groupName(members []string) string {
+	members = slices.Clone(members)
+	slices.Sort(members)
+	names := make([]string, 0, len(members))
+	for _, member := range slices.Compact(members) {
+		if member = strings.TrimSpace(member); member == "" {
+			continue
+		}
+		address, _ := normalizeAddress(member)
+		contact := contacts[address]
+		switch {
+		case contact.FirstName != "":
+			member = contact.FirstName
+		case contact.Name != "":
+			member = contact.Name
+		}
+		names = append(names, member)
+	}
+	return strings.Join(names, ", ")
+}
+
 // imsg chats only lists conversations with messages, even with a high limit.
 // Read the same chat and handle tables directly to include every conversation.
 const directoryChatsQuery = `
@@ -54,7 +90,7 @@ SELECT coalesce(nullif(trim(coalesce(r.ZFIRSTNAME, '') || ' ' ||
                             coalesce(r.ZMIDDLENAME || ' ', '') ||
                             coalesce(r.ZLASTNAME, '')), ''),
                 nullif(r.ZNICKNAME, ''), nullif(r.ZORGANIZATION, ''), r.ZNAME, '') AS name,
-       a.address
+       coalesce(r.ZFIRSTNAME, '') AS first_name, a.address
 FROM addresses a JOIN ZABCDRECORD r ON r.Z_PK = a.owner
 WHERE a.address IS NOT NULL
 ORDER BY r.Z_PK`
@@ -77,10 +113,11 @@ func (b backend) directory() (directory, error) {
 			return directory{}, fmt.Errorf("decode recipient chats: %w", err)
 		}
 	}
-	names, err := b.directoryContacts()
+	contacts, err := b.readContacts()
 	if err != nil {
 		return directory{}, err
 	}
+	names := contacts.fullNames()
 	d := directory{chats: make([]directoryChat, 0, len(rows))}
 	for _, row := range rows {
 		c := chat{ID: row.ID, GUID: row.GUID, Identifier: row.Identifier, Name: row.DisplayName, IsGroup: row.IsGroup != 0}
@@ -92,7 +129,11 @@ func (b backend) directory() (directory, error) {
 		if err := json.Unmarshal([]byte(row.Members), &members); err != nil {
 			return directory{}, fmt.Errorf("decode chat participants: %w", err)
 		}
-		if !c.IsGroup && len(members) == 0 {
+		if c.IsGroup && row.DisplayName == "" {
+			if name := contacts.groupName(members); name != "" {
+				c.Name, named = name, true
+			}
+		} else if !c.IsGroup && len(members) == 0 {
 			members = []string{c.Identifier}
 		}
 		var addresses []string
@@ -135,7 +176,7 @@ func (b backend) directory() (directory, error) {
 	return d, nil
 }
 
-func (b backend) directoryContacts() (map[string]string, error) {
+func (b backend) readContacts() (contactsByAddress, error) {
 	command := `for db in "$HOME/Library/Application Support/AddressBook"/AddressBook-v*.abcddb "$HOME/Library/Application Support/AddressBook"/Sources/*/AddressBook-v*.abcddb; do
   [ -r "$db" ] || continue
   /usr/bin/sqlite3 -batch -bail -readonly -init /dev/null -json "$db" ` + shellQuote(directoryContactsQuery) + ` 2>/dev/null || continue
@@ -144,19 +185,22 @@ done`
 	if err != nil {
 		return nil, err
 	}
-	names := make(map[string]string)
+	contacts := make(contactsByAddress)
 	d := json.NewDecoder(bytes.NewReader(out))
 	for {
-		var rows []recipientOption
+		var rows []struct {
+			contactName
+			Address string `json:"address"`
+		}
 		if err := d.Decode(&rows); err == io.EOF {
-			return names, nil
+			return contacts, nil
 		} else if err != nil {
 			return nil, fmt.Errorf("decode local contacts: %w", err)
 		}
 		for _, row := range rows {
 			address, err := normalizeAddress(row.Address)
-			if err == nil && names[address] == "" {
-				names[address] = strings.TrimSpace(row.Name)
+			if err == nil && contacts[address].Name == "" {
+				contacts[address] = contactName{strings.TrimSpace(row.Name), strings.TrimSpace(row.FirstName)}
 			}
 		}
 	}

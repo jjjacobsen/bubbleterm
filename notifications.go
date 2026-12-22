@@ -41,7 +41,7 @@ func (event watchEvent) newMessage(startedAt time.Time, lastID int) bool {
 type notificationDirectory struct {
 	mu      sync.Mutex
 	chats   map[int]chat
-	names   map[string]string
+	names   contactsByAddress
 	expires time.Time
 	loading chan struct{}
 }
@@ -57,7 +57,7 @@ func (d *notificationDirectory) updateChats(chats []chat) {
 	d.mu.Unlock()
 }
 
-func (d *notificationDirectory) refresh(load func() (map[string]string, error)) <-chan struct{} {
+func (d *notificationDirectory) refresh(load func() (contactsByAddress, error)) <-chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.loading == nil && !time.Now().Before(d.expires) {
@@ -85,7 +85,7 @@ func (b backend) notificationHandler(command string, hidden *chatStore) func(con
 		return nil
 	}
 	d := &s.notificationDirectory
-	d.refresh(b.directoryContacts)
+	d.refresh(b.readContacts)
 	return func(ctx context.Context, event watchEvent) {
 		if hidden.containsID(event.ChatID) {
 			return
@@ -94,7 +94,7 @@ func (b backend) notificationHandler(command string, hidden *chatStore) func(con
 		if body == "" {
 			return
 		}
-		pending := d.refresh(b.directoryContacts)
+		pending := d.refresh(b.readContacts)
 		go func() {
 			summary := d.summary(ctx, event, pending)
 			// The chat may have been hidden while its contact name was loading.
@@ -114,7 +114,7 @@ func (d *notificationDirectory) lookup(event watchEvent, address string) (chat, 
 			return c, c.ContactName
 		}
 	}
-	return c, d.names[address]
+	return c, d.names[address].Name
 }
 
 func (d *notificationDirectory) summary(ctx context.Context, event watchEvent, pending <-chan struct{}) string {

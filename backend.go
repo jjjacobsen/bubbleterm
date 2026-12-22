@@ -217,13 +217,42 @@ func readRows[T any](b backend, op, remote string) ([]T, error) {
 }
 
 func (b backend) chats() ([]chat, unreadPositions, error) {
-	chats, err := readRows[chat](b, "list chats", "chats --limit 100 --json")
+	type listedChat struct {
+		chat
+		DisplayName  string   `json:"display_name"`
+		Participants []string `json:"participants"`
+	}
+	rows, err := readRows[listedChat](b, "list chats", "chats --limit 100 --json")
 	if err != nil {
 		return nil, nil, err
 	}
-	if s, err := b.session(); err == nil {
-		s.notificationDirectory.updateChats(chats)
+	chats := make([]chat, 0, len(rows))
+	session, err := b.session()
+	if err != nil {
+		return nil, nil, err
 	}
+	d := &session.notificationDirectory
+	var contacts contactsByAddress
+	for _, row := range rows {
+		c := row.chat
+		name := strings.TrimSpace(c.Name)
+		if c.IsGroup && len(row.Participants) != 0 && strings.TrimSpace(row.DisplayName) == "" &&
+			(name == "" || name == c.Identifier || name == c.GUID) {
+			if contacts == nil {
+				if ready := d.refresh(b.readContacts); ready != nil {
+					<-ready
+				}
+				d.mu.Lock()
+				contacts = d.names
+				d.mu.Unlock()
+			}
+			if name := contacts.groupName(row.Participants); name != "" {
+				c.Name = name
+			}
+		}
+		chats = append(chats, c)
+	}
+	d.updateChats(chats)
 	unread, err := b.unreadChats()
 	if err != nil {
 		return nil, nil, err
