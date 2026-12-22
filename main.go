@@ -931,6 +931,10 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 		}
 		return nil
 	}
+	if (m.focus == uiChats || m.focus == uiHistory || m.focus == uiCompose) && (key == "alt+j" || key == "alt+k") {
+		m.moveChat(strings.TrimPrefix(key, "alt+"))
+		return nil
+	}
 	if (m.focus == uiChats || m.focus == uiHistory) && (key == "J" || key == "K") {
 		m.moveChat(strings.ToLower(key))
 		return nil

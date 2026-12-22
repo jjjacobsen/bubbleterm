@@ -10,6 +10,9 @@ import (
 
 func (m *ui) hiddenKey(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
+	if key == "alt+j" || key == "alt+k" {
+		key = strings.TrimPrefix(key, "alt+")
+	}
 	switch key {
 	case "esc", "H":
 		if !k.Paste {

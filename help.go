@@ -28,7 +28,8 @@ or the composer to type
 
 CHATS
 Enter, Tab, or →  Open history
-J/K  Select next/previous chat in the chat list (also from history)
+J/K or Alt+J/K  Select next/previous chat (also from history)
+Alt+J/K  Also works while composing. Keeps your draft
 n/N  Start a new chat
 p/P  Pin or unpin chat
 m/M  Mark selected chat read (or opened chat from history)
@@ -36,7 +37,7 @@ h  Hide chat
 H  Show hidden chats
 
 HIDDEN CHATS
-J/K  Also move down/up
+J/K or Alt+J/K  Also move down/up
 h  Unhide chat
 H or Esc  Return to chats
 
