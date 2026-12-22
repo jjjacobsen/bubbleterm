@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const historyDetailsQuery = `
@@ -51,6 +54,28 @@ type reactionEvent struct {
 	Kind   int    `json:"kind"`
 	Emoji  string `json:"emoji"`
 	Notice string `json:"notice"`
+}
+
+var tapbacks = [...]string{"love", "like", "dislike", "laugh", "emphasis", "question"}
+
+func (b backend) react(target reactionTarget, kind int) error {
+	name := "remove"
+	if kind != 0 {
+		name = tapbacks[kind-2000]
+	}
+	command := fmt.Sprintf(`exec "$HOME/.local/bin/bubbleterm-react" --target %s %s %d %s %s`,
+		shellQuote(target.chatGUID), shellQuote(target.part), target.chatID, shellQuote(target.guid), shellQuote(name))
+	if target.attachment != "" {
+		command += " --attachment " + shellQuote(target.attachment)
+	}
+	var receipt bytes.Buffer
+	if err := b.runTo("react to message", command, &receipt, 90*time.Second); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(receipt.Bytes())) == 0 {
+		return errors.New("no reaction confirmation from the Mac")
+	}
+	return nil
 }
 
 func (r reactionEvent) symbol() string {
@@ -111,23 +136,15 @@ func applyHistoryDetails(rows []message, events []reactionEvent) {
 		if row.Text == "" && len(row.Attachments) == 0 {
 			row.Text = notices[row.ID]
 		}
-		mine := make(map[string]string)
 		others := make(map[string]int)
 		for key, event := range active[row.ID] {
-			if symbol := event.symbol(); symbol != "" {
-				if key.FromMe == 1 {
-					mine[key.Part] = symbol
-				} else {
-					others[symbol]++
-				}
+			if key.FromMe == 1 {
+				row.setOwnReaction(key.Part, event)
+			} else if symbol := event.symbol(); symbol != "" {
+				others[symbol]++
 			}
 		}
 		var symbols []string
-		for _, part := range slices.Sorted(maps.Keys(mine)) {
-			symbols = append(symbols, mine[part])
-		}
-		row.MyReaction = strings.Join(symbols, " ")
-		symbols = symbols[:0]
 		for _, symbol := range slices.Sorted(maps.Keys(others)) {
 			if count := others[symbol]; count > 1 {
 				symbol += "×" + strconv.Itoa(count)
@@ -136,4 +153,15 @@ func applyHistoryDetails(rows []message, events []reactionEvent) {
 		}
 		row.OtherReactions = strings.Join(symbols, " ")
 	}
+}
+
+func (m *message) setOwnReaction(part string, event reactionEvent) {
+	if event.Kind == 0 {
+		delete(m.MyReactions, part)
+		return
+	}
+	if m.MyReactions == nil {
+		m.MyReactions = make(map[string]reactionEvent)
+	}
+	m.MyReactions[part] = event
 }

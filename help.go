@@ -64,6 +64,7 @@ Ctrl+G  Edit draft in Neovim, including the first message in a new chat
 Ctrl+V  Paste text or a photo while composing
 Ctrl+O  Attach a photo or video to a new message
 Ctrl+X  Remove attachment
+Ctrl+Z  Recover a failed or unconfirmed send in an empty composer
 
 SEARCH
 /  Search chats, hidden chats, or loaded history

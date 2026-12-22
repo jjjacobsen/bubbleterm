@@ -246,7 +246,7 @@ func (m *ui) sendFirstMessage() tea.Cmd {
 		s.err = errors.New("write a message before sending")
 		return nil
 	}
-	if m.writing {
+	if m.outgoingBusy() {
 		s.err = errors.New("another action is still in progress")
 		return nil
 	}
@@ -266,7 +266,7 @@ func (m *ui) finishNewChat(msg newChatStarted) tea.Cmd {
 		s.err = msg.err
 		return nil
 	}
-	m.sentReads = append(m.sentReads, msg.chat.ID)
+	m.queueRead(readRequest{id: msg.chat.ID, action: fmt.Sprintf("message sent to chat %d, but could not mark it read", msg.chat.ID)})
 	return tea.Batch(m.openDirectoryChat(msg.chat), m.loadChats())
 }
 

@@ -29,22 +29,21 @@ type chat struct {
 }
 
 type message struct {
-	ID                 int          `json:"id"`
-	GUID               string       `json:"guid"`
-	Text               string       `json:"text"`
-	Sender             string       `json:"sender"`
-	SenderName         string       `json:"sender_name"`
-	FromMe             bool         `json:"is_from_me"`
-	Editable           bool         `json:"-"`
-	CreatedAt          time.Time    `json:"created_at"`
-	UnsentAt           *time.Time   `json:"unsent_at"`
-	BalloonBundleID    string       `json:"balloon_bundle_id"`
-	Attachments        []attachment `json:"attachments"`
-	Links              []string     `json:"-"`
-	Thread             threadOrigin `json:"-"`
-	MyReaction         string       `json:"-"`
-	OtherReactions     string       `json:"-"`
-	SelectedAttachment *attachment  `json:"-"`
+	ID              int                      `json:"id"`
+	GUID            string                   `json:"guid"`
+	Text            string                   `json:"text"`
+	Sender          string                   `json:"sender"`
+	SenderName      string                   `json:"sender_name"`
+	FromMe          bool                     `json:"is_from_me"`
+	Editable        bool                     `json:"-"`
+	CreatedAt       time.Time                `json:"created_at"`
+	UnsentAt        *time.Time               `json:"unsent_at"`
+	BalloonBundleID string                   `json:"balloon_bundle_id"`
+	Attachments     []attachment             `json:"attachments"`
+	Links           []string                 `json:"-"`
+	Thread          threadOrigin             `json:"-"`
+	MyReactions     map[string]reactionEvent `json:"-"`
+	OtherReactions  string                   `json:"-"`
 }
 
 const imsgPath = "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH "
@@ -271,14 +270,6 @@ func (b backend) history(id, limit int) ([]message, bool, error) {
 
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
-}
-
-func (b backend) react(id int, m message, kind string) error {
-	command := fmt.Sprintf(`exec "$HOME/.local/bin/bubbleterm-react" %d %s %s`, id, shellQuote(m.GUID), shellQuote(kind))
-	if m.SelectedAttachment != nil {
-		command += " --attachment " + shellQuote(m.SelectedAttachment.Filename)
-	}
-	return b.run("react to message", command)
 }
 
 // watch blocks until the stream stops or close cancels it.

@@ -34,8 +34,6 @@ const (
 	previewWorkers  = 2
 )
 
-var tapbacks = [...]string{"love", "like", "dislike", "laugh", "emphasis", "question"}
-
 type chatsLoaded struct {
 	chats  []chat
 	unread map[int]bool
@@ -49,10 +47,13 @@ type historyLoaded struct {
 	err                error
 }
 
-type chatViewed struct {
+type readRequest struct {
+	id     int
 	action string
-	err    error
+	quiet  bool
 }
+
+type chatViewed struct{ err error }
 
 type draftKey struct {
 	chatID   int
@@ -66,7 +67,6 @@ type messageDraft struct {
 	file     *draftFile
 	input    string
 	inputErr error
-	sendErr  error
 }
 
 func (d *messageDraft) insert(text string) {
@@ -81,12 +81,6 @@ type draftInput struct {
 	file  *draftFile
 	err   error
 	ready chan struct{} // non-nil for a clipboard read
-}
-
-type actionFinished struct {
-	draft  *messageDraft
-	chatID int // only set for sends
-	err    error
 }
 
 type messageEdit struct {
@@ -158,7 +152,8 @@ type watchRetry struct{}
 type catchUp struct{}
 
 type historyRow struct {
-	messageIndex    int  // -1 for a date label
+	messageIndex    int // -1 for a date label or local send
+	outgoing        *outgoingSend
 	attachmentIndex int  // -1 for message text or links
 	linkNumber      int  // 1-based, zero for non-link rows
 	photoRow        int  // 1 through previewHeight for thumbnail rows
@@ -190,8 +185,9 @@ type ui struct {
 	pinnedCount, chatIndex, chatTop int
 	chatScrolled, rowScrolled       bool // Wheel changes the viewport, not the selection.
 	hiddenIndex, hiddenTop          int
-	viewPending, viewing            int // chat IDs of a pending open and a running mark-read
-	sentReads                       []int
+	viewPending                     int // chat ID of a pending open
+	viewing                         readRequest
+	queuedReads                     []readRequest
 	viewErr                         error
 	terminalBlurred                 bool
 	messages                        []message
@@ -208,9 +204,13 @@ type ui struct {
 	replyContext                    string
 	editor                          *messageEdit
 	clipboardRead                   *draftInput
-	sending                         *messageDraft
+	outgoing                        []*outgoingSend
+	pendingOutgoing                 []outgoingAction
+	sending                         *outgoingSend
+	deferredSendHistory             *historyLoaded
 	upload                          *fileUpload
-	target                          message
+	reacting                        *outgoingReaction
+	reactionChoice                  reactionTarget
 	chatsBusy, chatsAgain           bool
 	historyBusy, historyAgain       bool
 	historyLimit, historyVersion    int
@@ -273,9 +273,10 @@ func (m *ui) cleanupDrafts() {
 		}
 	}
 	for _, draft := range m.drafts {
-		if draft.file != nil {
-			draft.file.cleanup()
-		}
+		draft.file.cleanup()
+	}
+	for _, send := range m.outgoing {
+		send.file.cleanup()
 	}
 }
 
@@ -358,11 +359,15 @@ func (m *ui) refresh() tea.Cmd {
 
 func (m *ui) openSelectedChat(markViewed bool) tea.Cmd {
 	c := m.chats[m.chatIndex]
-	if m.historyChat.ID != c.ID {
+	changed := m.historyChat.ID != c.ID || m.historyChat.GUID != c.GUID
+	if changed {
 		m.clearHistory()
 	}
 	m.historyChat, m.focus = c, uiHistory
 	m.chatScrolled, m.rowScrolled = false, false
+	if changed {
+		m.setHistory(nil, true)
+	}
 	if markViewed {
 		m.requestViewChat()
 	}
@@ -373,6 +378,7 @@ func (m *ui) clearHistory() {
 	m.historyChat = chat{}
 	m.viewPending, m.viewErr, m.historyAgain = 0, nil, false
 	m.messages, m.rows, m.historySearch = nil, nil, nil
+	m.deferredSendHistory = nil
 	if !m.searchingChats() {
 		m.focus, m.search = uiChats, nil
 	}
@@ -414,7 +420,7 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.flash = &flashSearch{labels: make(map[flashTarget]string)}
 			return m, nil
 		}
-		if key == "esc" && m.search == nil && m.height >= 2 {
+		if key == "esc" && m.search == nil && m.focus != uiReact && m.height >= 2 {
 			if _, err := m.footerError(); err != nil {
 				*err = nil
 				return m, nil
@@ -450,6 +456,7 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	} else {
 		cmd = m.update(msg)
 	}
+	outgoing := m.startNextOutgoing()
 	view := m.maybeViewChat()
 	if prefix, err := m.footerError(); err != nil {
 		m.lastError = prefix + cleanText((*err).Error())
@@ -460,9 +467,9 @@ func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.updateFlash(layout)
 	}
 	if wasHidden || m.focus == uiHidden {
-		return m, tea.Batch(cmd, view)
+		return m, tea.Batch(cmd, outgoing, view)
 	}
-	return m, tea.Batch(cmd, view, m.loadPreviews(layout.historyHeight))
+	return m, tea.Batch(cmd, outgoing, view, m.loadPreviews(layout.historyHeight))
 }
 
 func (m *ui) mousePane(k tea.MouseMsg, layout paneLayout) (pane, row int, ok bool) {
@@ -555,6 +562,30 @@ func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
 	return nil, false
 }
 
+func (m *ui) currentHistory(msg historyLoaded) bool {
+	return msg.version == m.historyVersion && msg.limit == m.historyLimit && m.historyChat.ID == msg.id
+}
+
+func (m *ui) applyHistory(msg historyLoaded) {
+	m.moreHistory = msg.more
+	messages := msg.messages
+	follow := m.followHistory(messages)
+	// Keep the loaded prefix when newer arrivals shift the window while browsing.
+	if msg.more && (m.rowIndex < len(m.rows)-1 || m.historyScrolledAway()) {
+		overlap := slices.IndexFunc(m.messages, func(item message) bool { return item.ID == messages[0].ID })
+		if overlap > 0 {
+			messages = slices.Concat(m.messages[:overlap], messages)
+		}
+	}
+	if follow {
+		m.rowScrolled = false
+	}
+	m.setHistory(messages, follow)
+	if m.search != nil && m.focus == uiHistory {
+		m.updateSearch()
+	}
+}
+
 func (m *ui) followHistory(messages []message) bool {
 	// History is ordered by date. Older pages and reaction updates do not
 	// advance the newest message. Consume it even when follow is paused.
@@ -578,26 +609,40 @@ func (m *ui) historyScrolledAway() bool {
 	return m.rowScrolled && m.rowTop+m.layout().historyHeight < len(m.rows)
 }
 
+func (m *ui) hasSelectedMessage() bool {
+	return len(m.rows) > 0 && m.rows[m.rowIndex].messageIndex >= 0
+}
+
 func (m *ui) atLatestMessage() bool {
-	return len(m.rows) > 0 && m.rows[m.rowIndex].messageIndex == len(m.messages)-1
+	return m.hasSelectedMessage() && m.rows[m.rowIndex].messageIndex == len(m.messages)-1
 }
 
 func (m *ui) requestViewChat() {
 	c := m.historyChat
-	if c.Unread && c.ID != m.viewing && (len(m.rows) == 0 || m.atLatestMessage()) {
+	if c.Unread && c.ID != m.viewing.id && (len(m.rows) == 0 || m.atLatestMessage()) {
 		m.viewPending, m.viewErr, m.actionErr = c.ID, nil, nil
 	}
 }
 
+func (m *ui) queueRead(request readRequest) {
+	if !slices.ContainsFunc(m.queuedReads, func(read readRequest) bool { return read.id == request.id }) {
+		m.queuedReads = append(m.queuedReads, request)
+	}
+}
+
 func (m *ui) maybeViewChat() tea.Cmd {
-	if m.viewing == 0 && len(m.sentReads) > 0 {
-		id := m.sentReads[0]
-		m.sentReads = m.sentReads[1:]
-		if m.viewPending == id {
+	// Marking read can switch the live Messages transcript.
+	if m.outgoingBusy() {
+		return nil
+	}
+	if len(m.queuedReads) > 0 {
+		request := m.queuedReads[0]
+		m.queuedReads = m.queuedReads[1:]
+		if m.viewPending == request.id {
 			m.viewPending = 0
 		}
 		// Only the Mac can tell whether the destination is still unread.
-		return m.markRead(id, fmt.Sprintf("message sent to chat %d, but could not mark it read", id))
+		return m.markRead(request)
 	}
 	id := m.viewPending
 	if id == 0 {
@@ -610,7 +655,7 @@ func (m *ui) maybeViewChat() tea.Cmd {
 		return nil
 	}
 	// Refreshes may resolve a chat as already read or move the latest message.
-	if m.viewing != 0 || m.chatsBusy || m.historyBusy {
+	if m.chatsBusy || m.historyBusy {
 		return nil
 	}
 	m.viewPending = 0
@@ -621,12 +666,12 @@ func (m *ui) maybeViewChat() tea.Cmd {
 		m.viewErr = errors.New("latest message is not available")
 		return nil
 	}
-	return m.markRead(id, "")
+	return m.markRead(readRequest{id: id})
 }
 
-func (m *ui) markRead(id int, action string) tea.Cmd {
-	m.viewing = id
-	return func() tea.Msg { return chatViewed{action, m.b.viewChat(id)} }
+func (m *ui) markRead(request readRequest) tea.Cmd {
+	m.viewing = request
+	return func() tea.Msg { return chatViewed{m.b.viewChat(request.id)} }
 }
 
 func (m *ui) update(msg tea.Msg) tea.Cmd {
@@ -665,25 +710,14 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		}
 	case historyLoaded:
 		m.historyBusy = false
-		if msg.version == m.historyVersion && msg.limit == m.historyLimit && m.historyChat.ID == msg.id {
+		if m.currentHistory(msg) {
 			m.historyErr, m.historyFailed = msg.err, msg.err != nil
 			if msg.err == nil {
-				m.moreHistory = msg.more
-				messages := msg.messages
-				follow := m.followHistory(messages)
-				// Keep the loaded prefix when newer arrivals shift the window while browsing.
-				if msg.more && (m.rowIndex < len(m.rows)-1 || m.historyScrolledAway()) {
-					overlap := slices.IndexFunc(m.messages, func(item message) bool { return item.ID == messages[0].ID })
-					if overlap > 0 {
-						messages = slices.Concat(m.messages[:overlap], messages)
-					}
-				}
-				if follow {
-					m.rowScrolled = false
-				}
-				m.setHistory(messages, follow)
-				if m.search != nil && m.focus == uiHistory {
-					m.updateSearch()
+				if m.sending != nil && m.sending.key.chatKey() == m.plainDraftKey() {
+					// A watch snapshot can contain the send before its GUID is known.
+					m.deferredSendHistory = &msg
+				} else {
+					m.applyHistory(msg)
 				}
 			}
 		}
@@ -691,17 +725,17 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 			return m.loadHistory()
 		}
 	case chatViewed:
-		id := m.viewing
-		m.viewing = 0
+		request := m.viewing
+		m.viewing = readRequest{}
 		if msg.err == nil {
-			if m.directoryChat != nil && m.directoryChat.ID == id {
+			if m.directoryChat != nil && m.directoryChat.ID == request.id {
 				m.directoryChat.Unread = false
 			}
 			return m.loadChats()
 		}
-		if msg.action != "" {
-			m.actionErr = fmt.Errorf("%s: %w", msg.action, msg.err)
-		} else if m.historyChat.ID == id && m.historyChat.Unread {
+		if request.action != "" {
+			m.actionErr = fmt.Errorf("%s: %w", request.action, msg.err)
+		} else if m.historyChat.ID == request.id && m.historyChat.Unread {
 			m.viewErr = msg.err
 		}
 	case previewLoaded:
@@ -771,26 +805,10 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 			m.focus, m.editor = uiHistory, nil
 		}
 		return m.refresh()
-	case actionFinished:
-		m.writing, m.actionErr = false, msg.err
-		m.sending, m.upload = nil, nil
-		if msg.err != nil {
-			if msg.draft != nil && errors.Is(msg.err, errSendUncertain) {
-				msg.draft.sendErr = msg.err
-			}
-			if errors.Is(msg.err, errSendOutcomeUnknown) || errors.Is(msg.err, errSendUncertain) {
-				return m.refresh()
-			}
-			return nil
-		}
-		if draft := msg.draft; draft != nil {
-			if draft.file != nil {
-				draft.file.cleanup()
-			}
-			*draft = messageDraft{}
-			m.sentReads = append(m.sentReads, msg.chatID)
-		}
-		return m.refresh()
+	case sendFinished:
+		return m.finishSend(msg)
+	case reactionFinished:
+		return m.finishReaction(msg.err)
 	case tea.KeyMsg:
 		return m.key(msg)
 	}
@@ -835,9 +853,9 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 	id := c.ID
 	if (m.focus == uiChats || m.focus == uiHistory) && (key == "m" || key == "M") && !k.Paste {
 		m.resumeSelection()
-		if c.Unread && m.viewing == 0 {
+		if c.Unread && !m.outgoingBusy() {
 			m.viewPending, m.viewErr, m.actionErr = 0, nil, nil
-			return m.markRead(id, fmt.Sprintf("could not mark chat %d read", id))
+			return m.markRead(readRequest{id: id, action: fmt.Sprintf("could not mark chat %d read", id)})
 		}
 		return nil
 	}
@@ -854,10 +872,10 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 		switch {
 		case key == "esc":
 			m.focus = uiHistory
-		case !m.writing && key == "7" && m.target.MyReaction != "":
-			return m.react(id, "remove")
-		case !m.writing && len(key) == 1 && key[0] >= '1' && key[0] <= '6':
-			return m.react(id, tapbacks[key[0]-'1'])
+		case !k.Paste && key == "7" && m.canRemoveReaction():
+			m.queueReaction(0)
+		case !k.Paste && len(key) == 1 && key[0] >= '1' && key[0] <= '6':
+			m.queueReaction(2000 + int(key[0]-'1'))
 		}
 	case uiChats:
 		switch key {
@@ -894,15 +912,15 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 		case "i":
 			m.startCompose(draftKey{chatID: id}, "")
 		case "R":
-			if len(m.rows) > 0 {
+			if m.hasSelectedMessage() {
 				m.startReply(id, m.messages[m.rows[m.rowIndex].messageIndex])
 			}
 		case "e":
-			if !m.writing && len(m.rows) > 0 {
+			if !m.writing && m.hasSelectedMessage() {
 				m.startEdit(id, m.messages[m.rows[m.rowIndex].messageIndex])
 			}
 		case "c", "C":
-			if len(m.rows) > 0 {
+			if m.hasSelectedMessage() {
 				return m.copy(clipboardMessage(m.messages[m.rows[m.rowIndex].messageIndex]))
 			}
 		case "shift+enter":
@@ -927,7 +945,7 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 					}
 					return linkOpened{}
 				}
-			} else if len(m.rows) == 0 || m.rows[m.rowIndex].attachmentIndex < 0 {
+			} else if len(m.rows) == 0 || (m.hasSelectedMessage() && m.rows[m.rowIndex].attachmentIndex < 0) {
 				m.requestViewChat()
 			}
 		case "o":
@@ -939,24 +957,14 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 				}
 			}
 		case "r":
-			if !m.writing && len(m.rows) > 0 {
-				row := m.rows[m.rowIndex]
-				m.focus, m.target, m.actionErr = uiReact, m.messages[row.messageIndex], nil
-				if row.attachmentIndex >= 0 {
-					m.target.SelectedAttachment = &m.target.Attachments[row.attachmentIndex]
-				}
+			if m.hasSelectedMessage() {
+				m.chooseReaction(m.rows[m.rowIndex])
 			}
 		default:
 			m.moveHistory(key)
 		}
 	}
 	return nil
-}
-
-func (m *ui) react(id int, kind string) tea.Cmd {
-	target := m.target
-	m.focus, m.writing, m.actionErr = uiHistory, true, nil
-	return func() tea.Msg { return actionFinished{err: m.b.react(id, target, kind)} }
 }
 
 func (m *ui) copy(text string) tea.Cmd {
@@ -968,7 +976,7 @@ func (m *ui) copy(text string) tea.Cmd {
 }
 
 func (m *ui) selectedAttachment() attachment {
-	if len(m.rows) == 0 {
+	if !m.hasSelectedMessage() {
 		return attachment{}
 	}
 	row := m.rows[m.rowIndex]
@@ -989,7 +997,7 @@ func (m *ui) selectedAttachment() attachment {
 }
 
 func (m *ui) selectedLink() string {
-	if len(m.rows) == 0 {
+	if !m.hasSelectedMessage() {
 		return ""
 	}
 	row := m.rows[m.rowIndex]
@@ -1015,7 +1023,7 @@ func (m *ui) reselectChats() {
 		m.chatIndex = min(m.chatIndex, max(0, len(m.chats)-1))
 	}
 	if m.historyChat.ID != 0 {
-		if i := chatIndex(m.chats, m.historyChat.ID); i >= 0 {
+		if i := chatIndex(m.chats, m.historyChat.ID); i >= 0 && m.chats[i].GUID == m.historyChat.GUID {
 			m.historyChat = m.chats[i]
 			if !m.historyChat.Unread {
 				m.viewErr = nil
@@ -1098,7 +1106,7 @@ func (m *ui) moveHistory(key string) {
 		current := m.rows[index]
 		for i := index + step; i >= 0 && i < len(m.rows); i += step {
 			next := m.rows[i]
-			if next.messageIndex < 0 || next.sameItem(current) {
+			if next.isDate() || next.sameItem(current) {
 				continue
 			}
 			for i > 0 && next.sameItem(m.rows[i-1]) {
@@ -1110,7 +1118,7 @@ func (m *ui) moveHistory(key string) {
 		return
 	}
 	index = moveIndex(key, index, len(m.rows), m.layout().historyHeight)
-	if m.rows[index].messageIndex < 0 {
+	if m.rows[index].isDate() {
 		if index > 0 && index < m.rowIndex {
 			index--
 		} else {
@@ -1120,8 +1128,12 @@ func (m *ui) moveHistory(key string) {
 	m.rowIndex = index
 }
 
+func (r historyRow) isDate() bool {
+	return r.messageIndex < 0 && r.outgoing == nil
+}
+
 func (r historyRow) sameItem(other historyRow) bool {
-	return r.messageIndex == other.messageIndex && r.attachmentIndex == other.attachmentIndex && r.linkNumber == other.linkNumber
+	return r.messageIndex == other.messageIndex && r.outgoing == other.outgoing && r.attachmentIndex == other.attachmentIndex && r.linkNumber == other.linkNumber
 }
 
 func (m *ui) startCompose(key draftKey, replyContext string) {
@@ -1188,6 +1200,10 @@ func (m *ui) edit(k tea.KeyMsg) tea.Cmd {
 			m.actionErr = errors.New("the 15-minute edit window has expired")
 			return nil
 		}
+		if m.outgoingBusy() {
+			m.actionErr = errors.New("another action is still in progress")
+			return nil
+		}
 		target := editor.target
 		m.writing, m.actionErr = true, nil
 		return func() tea.Msg { return editFinished{m.b.edit(target.chatID, target.guid, text)} }
@@ -1207,14 +1223,16 @@ func (m *ui) compose(k tea.KeyMsg) tea.Cmd {
 		m.focus = uiHistory
 		return nil
 	}
-	if draft == m.sending || draft.input != "" {
+	if draft.input != "" {
 		return nil
 	}
 	switch k.Type {
 	case tea.KeyCtrlG:
 		return editInNeovim(draft)
 	case tea.KeyEnter:
-		return m.sendDraft(key, draft)
+		m.sendDraft(key, draft)
+	case tea.KeyCtrlZ:
+		m.recoverSend(key, draft)
 	case tea.KeyCtrlV:
 		m.actionErr = nil
 		if m.clipboardRead != nil {
@@ -1311,37 +1329,19 @@ func (m *ui) finishDraftInput(msg *draftInput) {
 	draft.insert(msg.text)
 }
 
-func (m *ui) sendDraft(key draftKey, draft *messageDraft) tea.Cmd {
-	if draft.sendErr != nil {
-		m.actionErr = draft.sendErr
-		return nil
-	}
+func (m *ui) sendDraft(key draftKey, draft *messageDraft) {
 	if draft.file != nil && key.guid != "" {
 		draft.inputErr = errReplyAttachment
-		return nil
+		return
 	}
 	text := string(draft.text)
-	if m.writing || (draft.file == nil && strings.TrimSpace(text) == "") {
-		return nil
-	}
-	m.focus = uiHistory
-	m.writing, m.sending, m.actionErr = true, draft, nil
-	draft.inputErr = nil
-	if draft.file != nil {
-		file := *draft.file
-		upload := &fileUpload{size: file.Size, updates: make(chan int64, 1)}
-		m.upload = upload
-		return tea.Batch(func() tea.Msg {
-			defer close(upload.updates)
-			return actionFinished{draft, key.chatID, m.b.sendFile(key.chatID, text, file, upload.report)}
-		}, func() tea.Msg { return upload.wait(m.done) })
-	}
-	return func() tea.Msg {
-		if key.guid != "" {
-			return actionFinished{draft, key.chatID, m.b.reply(key.chatID, key.guid, text)}
+	if strings.TrimSpace(text) == "" {
+		if draft.file == nil {
+			return
 		}
-		return actionFinished{draft, key.chatID, m.b.send(key.chatID, key.chatGUID, text)}
+		text = ""
 	}
+	m.queueSend(key, draft, text)
 }
 
 func moveIndex(key string, index, size, page int) int {
@@ -1463,9 +1463,11 @@ func (m *ui) setHistory(messages []message, follow bool) {
 	var selectedID, offset int
 	if !follow {
 		old = m.rows[m.rowIndex]
-		selectedID = m.messages[old.messageIndex].ID
+		if old.messageIndex >= 0 {
+			selectedID = m.messages[old.messageIndex].ID
+		}
 		if old.attachmentIndex < 0 && old.linkNumber == 0 {
-			for row := m.rowIndex - 1; row >= 0 && m.rows[row].messageIndex == old.messageIndex; row-- {
+			for row := m.rowIndex - 1; row >= 0 && m.rows[row].sameItem(old); row-- {
 				offset++
 			}
 		}
@@ -1509,7 +1511,7 @@ func (m *ui) setHistory(messages []message, follow bool) {
 			}
 		}
 		prevSender = senderID
-		reaction := oneLine(item.MyReaction)
+		reaction := m.ownReactionLabel(item)
 		if reaction != "" {
 			reaction = "[Your " + reaction + "] "
 		}
@@ -1529,7 +1531,8 @@ func (m *ui) setHistory(messages []message, follow bool) {
 			m.appendHistoryText(i, 0, prefix, text, width, searchable)
 			sender, reaction = "", ""
 		}
-		restore := !follow && item.ID == selectedID
+		restore := !follow && ((old.messageIndex >= 0 && item.ID == selectedID) ||
+			(old.outgoing != nil && item.FromMe && item.GUID != "" && item.GUID == old.outgoingGUID()))
 		if restore {
 			selected = start + min(offset, max(0, len(m.rows)-start-1))
 		}
@@ -1594,6 +1597,38 @@ func (m *ui) setHistory(messages []message, follow bool) {
 			}
 		}
 	}
+	for _, send := range m.outgoing {
+		if send.key.chatKey() != m.plainDraftKey() {
+			continue
+		}
+		if item := byGUID[send.guid]; send.guid != "" && item != nil && item.FromMe {
+			send.body = ""
+		}
+		if item := byGUID[send.fileGUID]; send.fileGUID != "" && item != nil && item.FromMe && len(item.Attachments) > 0 {
+			send.file = nil
+		}
+		if send.body != "" && (send.err == nil || send.guid != "") {
+			first := len(m.rows)
+			if send.key.guid != "" {
+				m.rows = append(m.rows, historyRow{messageIndex: -1, attachmentIndex: -1, text: ansi.Truncate("↳ "+send.replyContext, width, "")})
+			}
+			m.appendHistoryText(-1, 0, "", send.body, width, false)
+			for i := first; i < len(m.rows); i++ {
+				m.rows[i].outgoing, m.rows[i].alignBlock = send, len(m.rows)-first > 1
+			}
+			if !follow && old.outgoing == send && old.attachmentIndex < 0 {
+				selected = first + min(offset, len(m.rows)-first-1)
+			}
+		}
+		if send.file != nil && (send.err == nil || send.fileGUID != "") {
+			if !follow && old.outgoing == send && old.attachmentIndex == 0 {
+				selected = len(m.rows)
+			}
+			m.rows = append(m.rows, historyRow{messageIndex: -1, attachmentIndex: 0, outgoing: send,
+				text: ansi.Truncate("[Attachment] "+oneLine(send.file.Name), width, "")})
+		}
+	}
+	m.removeReconciledSends()
 	if follow {
 		m.rowIndex = max(0, len(m.rows)-1)
 	} else if selected >= 0 {
@@ -1601,7 +1636,7 @@ func (m *ui) setHistory(messages []message, follow bool) {
 		m.rowIndex = selected
 	} else {
 		m.rowIndex = min(m.rowIndex, max(0, len(m.rows)-1))
-		if len(m.rows) > 0 && m.rows[m.rowIndex].messageIndex < 0 {
+		if len(m.rows) > 0 && m.rows[m.rowIndex].isDate() {
 			m.rowIndex++
 		}
 	}
@@ -1786,7 +1821,7 @@ func (m *ui) keepSelectionVisible(layout paneLayout) {
 				end = start + previewHeight
 				m.rowTop = min(start, max(m.rowTop, end-height+1))
 			}
-			if start > 0 && m.rowTop == start && m.rows[start-1].messageIndex < 0 && end-start+2 <= height {
+			if start > 0 && m.rowTop == start && m.rows[start-1].isDate() && end-start+2 <= height {
 				m.rowTop--
 			}
 		}
@@ -1931,16 +1966,22 @@ func (m *ui) historyLine(row int) string {
 		return ""
 	}
 	line := m.rows[index]
-	if line.messageIndex < 0 {
+	if line.isDate() {
 		label := ansi.Truncate(line.text, width, "")
 		return strings.Repeat(" ", (width-ansi.StringWidth(label))/2) + "\x1b[2m" + label + "\x1b[22m"
 	}
-	current := m.rows[selectedRow]
-	selected := m.focus != uiChats && line.sameItem(current)
-	msg := m.messages[line.messageIndex]
-	mark := m.flash.mark(flashTarget{uiHistory, index}, marker(selected))
-	if mark == "  " && (index == 0 || m.rows[index-1].messageIndex != line.messageIndex) {
-		mark = "\x1b[2m·\x1b[22m "
+	mark, dot := "  ", "·"
+	fromMe := true
+	if line.outgoing == nil {
+		selected := m.focus != uiChats && line.sameItem(m.rows[selectedRow])
+		mark = m.flash.mark(flashTarget{uiHistory, index}, marker(selected))
+		fromMe = m.messages[line.messageIndex].FromMe
+	} else if line.outgoingGUID() == "" {
+		dot = "◌"
+	}
+	if mark == "  " && (index == 0 || m.rows[index-1].messageIndex != line.messageIndex ||
+		m.rows[index-1].outgoing != line.outgoing || (line.outgoing != nil && line.attachmentIndex >= 0)) {
+		mark = "\x1b[2m" + dot + "\x1b[22m "
 	}
 	blockWidth := m.historyBlockWidth()
 	var content string
@@ -1956,13 +1997,13 @@ func (m *ui) historyLine(row int) string {
 	if line.photoRow > 0 {
 		// Keep fixed-size previews even when a text block would be narrower.
 		cells = historyMarkerWidth + previewWidth
-		a := msg.Attachments[line.attachmentIndex]
+		a := m.messages[line.messageIndex].Attachments[line.attachmentIndex]
 		// Keep the layout but omit graphics placeholders behind overlays.
 		if p := m.previews[a.key()]; m.overlay == "" && p != nil && p.rows != nil {
 			content = mark + p.rows[line.photoRow-1]
 		}
 	}
-	if msg.FromMe {
+	if fromMe {
 		if line.attachmentIndex < 0 && len(content) > len(mark) {
 			content = mark + string(m.accent) + content[len(mark):] + "\x1b[39m"
 		}
@@ -1997,6 +2038,9 @@ func (m *ui) footer() string {
 	}
 	if m.search != nil {
 		return ansi.Truncate(m.search.prompt(m.width), m.width, "")
+	}
+	if m.focus == uiReact {
+		return ansi.Truncate(m.footerKeys(), m.width, "…")
 	}
 	if prefix, err := m.footerError(); err != nil {
 		firstLine, _, _ := strings.Cut((*err).Error(), "\n")
@@ -2044,15 +2088,19 @@ func (m *ui) footerKeys() string {
 		if m.moreHistory {
 			keys += "  o Older"
 		}
-		if len(m.rows) > 0 {
+		if m.hasSelectedMessage() {
 			item := m.messages[m.rows[m.rowIndex].messageIndex]
 			if item.Editable && item.withinEditWindow() {
 				keys += "  e Edit"
 			}
+			keys += "  R Reply  r React"
 		}
-		return keys + "  R Reply  r React"
+		return keys
 	case uiCompose:
 		keys := "Enter Send  Esc Back  Ctrl+G Neovim  Shift+Enter New Line  Ctrl+V Paste"
+		if m.failedSendIndex(m.composeDraft) >= 0 {
+			keys = "Ctrl+Z Recover Send  " + keys
+		}
 		if m.composeDraft.guid == "" {
 			keys += "  Ctrl+O Attach"
 		}
@@ -2061,7 +2109,7 @@ func (m *ui) footerKeys() string {
 		return "Enter Save  Esc Cancel  Shift+Enter New Line"
 	case uiReact:
 		keys := "? Help  Esc Back"
-		if m.target.MyReaction != "" {
+		if m.canRemoveReaction() {
 			keys += "  7 Remove"
 		}
 		return keys + "  1 Love  2 Like  3 Dislike  4 Laugh  5 Emphasize  6 Question"
@@ -2079,7 +2127,7 @@ func (m *ui) composerLines(height int) []string {
 		inner -= 4 // reserve the two sides of the box and their padding
 	}
 	prefix, context := "> ", ""
-	key := draftKey{chatID: m.historyChat.ID, chatGUID: m.historyChat.GUID}
+	key := m.plainDraftKey()
 	if m.focus == uiCompose {
 		key = m.composeDraft
 	}
@@ -2170,15 +2218,13 @@ func (m *ui) pendingStatus() string {
 			return "Waiting for send confirmation…"
 		}
 		return fmt.Sprintf("Uploading: %d / %d bytes", m.upload.sent, m.upload.size)
-	case m.sending != nil:
-		return "Sending…"
 	case m.focus == uiCompose && m.drafts[m.composeDraft].input != "":
 		return m.drafts[m.composeDraft].input
-	case m.viewPending != 0 || m.viewing != 0:
+	case !m.viewing.quiet && (m.viewing.id != 0 || (m.viewPending != 0 && m.reacting == nil)):
 		return "Waiting for Mac to mark chat read…"
 	case m.historyBusy && m.moreHistory && m.historyLimit > len(m.messages):
 		return "Loading older messages…"
-	case m.writing:
+	case m.writing && m.sending == nil:
 		return "Working…"
 	case m.chatsBusy && len(m.chats) == 0:
 		return "Loading chats…"
