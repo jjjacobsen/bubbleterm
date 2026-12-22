@@ -1122,7 +1122,7 @@ func (m *ui) rebuildChats() {
 
 func isMoveKey(key string) bool {
 	switch key {
-	case "up", "k", "down", "j", "ctrl+u", "ctrl+d", "pgup", "pgdown", "home", "<", "end", ">":
+	case "up", "k", "down", "j", "ctrl+u", "ctrl+d", "pgup", "pgdown", "home", "<", "g", "end", ">", "G":
 		return true
 	}
 	return false
@@ -1406,9 +1406,9 @@ func moveIndex(key string, index, size, page int) int {
 		index -= max(1, page-1)
 	case "pgdown":
 		index += max(1, page-1)
-	case "home", "<":
+	case "home", "<", "g":
 		index = 0
-	case "end", ">":
+	case "end", ">", "G":
 		index = size - 1
 	}
 	return min(max(0, index), max(0, size-1))

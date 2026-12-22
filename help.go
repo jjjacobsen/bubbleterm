@@ -21,7 +21,7 @@ NAVIGATION (CHATS, HIDDEN CHATS, HISTORY, HELP)
 ↑/↓ or k/j  Move up/down
 PgUp/PgDn  Move one page
 Ctrl+U/Ctrl+D  Move half a page
-Home/End or </>  Move to first/last
+Home/End, </>, or g/G  Move to first/last
 Mouse wheel over chats or history  Scroll without moving selection
 Left click a chat to open it, a history item to select it,
 or the composer to type
