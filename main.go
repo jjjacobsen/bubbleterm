@@ -618,8 +618,7 @@ func (m *ui) applyHistory(msg historyLoaded) {
 }
 
 func (m *ui) followHistory(messages []message) bool {
-	// History is ordered by date. Older pages and reaction updates do not
-	// advance the newest message. Consume it even when follow is paused.
+	// Older pages and reaction updates do not advance the newest message.
 	for _, item := range slices.Backward(messages) {
 		if item.UnsentAt != nil {
 			continue
@@ -630,8 +629,7 @@ func (m *ui) followHistory(messages []message) bool {
 		m.historyLatestID, m.historyLatestAt = item.ID, item.CreatedAt
 		// Use the session start, not the last poll: a message can be
 		// created before a refresh but synced to this Mac after it.
-		return !item.CreatedAt.Before(m.started) && m.search == nil && m.flash == nil && m.newChat == nil &&
-			!m.historyScrolledAway() && (m.focus == uiHistory || (m.focus == uiChats && m.sidebarWidth() > 0))
+		return !item.CreatedAt.Before(m.started)
 	}
 	return false
 }
