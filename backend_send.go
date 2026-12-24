@@ -110,6 +110,12 @@ func (b backend) dispatchSend(id int, guid string, target sendTarget, text, file
 	submittedService := ""
 	if callErr == nil {
 		switch {
+		case status == "not_started chat_unavailable":
+			destination := "the selected chat"
+			if target.IsGroup == 0 {
+				destination = "the chat for " + target.Address
+			}
+			return "", false, errors.Join(fmt.Errorf("message not sent: Mac Messages cannot find %s. Use the same destination in Messages on your Mac or iPhone", destination), releaseSend(guard))
 		case strings.HasPrefix(status, "not_started "):
 			return "", false, errors.Join(fmt.Errorf("message not sent: %s", strings.TrimPrefix(status, "not_started ")), releaseSend(guard))
 		case strings.HasPrefix(status, "unknown "):
@@ -288,7 +294,11 @@ const sendAppleScript = `on run argv
 	try
 		tell application "Messages"
 			if not running then return "not_started Open Messages on the Mac first"
-			set target to get chat id chatGUID
+			try
+				set target to get chat id chatGUID
+			on error number -1728
+				return "not_started chat_unavailable"
+			end try
 			set targetAccount to account of target
 			set liveService to service type of targetAccount as text
 			set liveMembers to handle of every participant of target
