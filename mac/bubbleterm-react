@@ -543,7 +543,7 @@ function showLinkMenu(owner, target, mode) {
     }
 }
 
-function mediaCenterVisible(view, owner) {
+function balloonCenterVisible(view, owner) {
     const [, top, , height] = bounds(view);
     const [, y, , h] = bounds(owner);
     return y + h / 2 > top && y + h / 2 < top + height;
@@ -884,18 +884,17 @@ function withTargetMenu(target, itemID, mode, useItem, { prepare, refreshTarget 
         throw new Error('Cannot open the exact target balloon menu');
     }
     if (mode === '--dry-run') return 'Target balloon found. No changes made in Messages.';
-    if (target.kind && !mediaCenterVisible(current.view, owner)) {
-        if (mode) throw new Error('Scroll to show the verified media balloon before checking its menu');
-        // Page scrolling can expose a sliver of a balloon without bringing its menu anchor into view.
+    const link = (target.link || target.calendarMinute) && role(owner) === 'AXLink';
+    if (!link && !balloonCenterVisible(current.view, owner)) {
+        // AXShowMenu can return success without opening a menu when the balloon center is clipped.
         const status = $.AXUIElementPerformAction(owner, 'AXScrollToVisible');
         owner = status === 0 && waitFor(() => {
             current = requireTranscript();
             const found = locate();
-            return found && mediaCenterVisible(current.view, found) && found;
+            return found && balloonCenterVisible(current.view, found) && found;
         }, 2);
-        if (!owner || !hasAction(owner, 'AXShowMenu')) throw new Error('Cannot bring the verified media balloon into view');
+        if (!owner || !hasAction(owner, 'AXShowMenu')) throw new Error('Cannot bring the verified balloon into view');
     }
-    const link = (target.link || target.calendarMinute) && role(owner) === 'AXLink';
     const showMenu = link ? () => showLinkMenu(owner, target, mode) : null;
     const attempts = refreshTarget && !link ? 2 : 1;
     return withMenuItem(app, window, owner, () => {
