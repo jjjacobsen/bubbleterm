@@ -58,7 +58,7 @@ REACTIONS
 Esc  Return to history
 
 COMPOSE, REPLY, AND EDIT
-Enter  Send message or save edit
+Enter  Send message or save edit and return to history
 Shift+Enter  Insert a new line
 Esc or Tab  Leave draft or cancel edit
 Ctrl+G  Edit draft in Neovim, including the first message in a new chat

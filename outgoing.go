@@ -45,9 +45,7 @@ func (m *ui) queueSend(key draftKey, draft *messageDraft, body string) {
 	m.outgoing = append(m.outgoing, send)
 	m.pendingOutgoing = append(m.pendingOutgoing, send)
 	*draft = messageDraft{}
-	if key.guid != "" {
-		m.startCompose(key.chatKey(), "")
-	}
+	m.focus, m.replyContext = uiHistory, ""
 	m.actionErr, m.rowScrolled = nil, false
 	m.setHistory(m.messages, true)
 }
