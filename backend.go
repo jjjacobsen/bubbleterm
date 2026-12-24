@@ -15,7 +15,10 @@ import (
 	"time"
 )
 
-type backend struct{ host string }
+type backend struct {
+	host        string
+	scriptStdin bool
+}
 
 type chat struct {
 	LastMessageAt time.Time `json:"last_message_at"`
@@ -200,7 +203,15 @@ func (b backend) runTo(op, remote string, out io.Writer, timeout time.Duration) 
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	// Headless sends can run on a shared Linux relay. Keep the body and
+	// receipt query out of local SSH process arguments.
+	var input io.Reader
+	if b.scriptStdin {
+		input = strings.NewReader(remote + "\n")
+		remote = "/bin/sh -s"
+	}
 	cmd := s.ssh(ctx, "--", b.host, remote)
+	cmd.Stdin = input
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = out, &stderr
 	if err := cmd.Run(); err != nil {
@@ -227,13 +238,30 @@ func readRows[T any](b backend, op, remote string) ([]T, error) {
 	}
 }
 
-func (b backend) chats() ([]chat, contactChats, unreadPositions, error) {
-	type listedChat struct {
-		chat
-		DisplayName  string   `json:"display_name"`
-		Participants []string `json:"participants"`
+type listedChat struct {
+	chat
+	DisplayName  string   `json:"display_name"`
+	Participants []string `json:"participants"`
+}
+
+func (row listedChat) namedChat(contacts contactsByAddress) chat {
+	c := row.chat
+	name := strings.TrimSpace(c.Name)
+	if c.IsGroup && len(row.Participants) != 0 && strings.TrimSpace(row.DisplayName) == "" &&
+		(name == "" || name == c.Identifier || name == c.GUID) {
+		if name := contacts.groupName(row.Participants); name != "" {
+			c.Name = name
+		}
 	}
-	rows, err := readRows[listedChat](b, "list chats", "chats --limit 100 --json")
+	return c
+}
+
+func (b backend) recentChats(limit int) ([]listedChat, error) {
+	return readRows[listedChat](b, "list chats", fmt.Sprintf("chats --limit %d --json", limit))
+}
+
+func (b backend) chats() ([]chat, contactChats, unreadPositions, error) {
+	rows, err := b.recentChats(100)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -254,22 +282,14 @@ func (b backend) chats() ([]chat, contactChats, unreadPositions, error) {
 	}
 	chats := make([]chat, 0, len(rows))
 	for _, row := range rows {
-		c := row.chat
-		name := strings.TrimSpace(c.Name)
-		if c.IsGroup && len(row.Participants) != 0 && strings.TrimSpace(row.DisplayName) == "" &&
-			(name == "" || name == c.Identifier || name == c.GUID) {
-			if name := contacts.groupName(row.Participants); name != "" {
-				c.Name = name
-			}
-		}
-		chats = append(chats, c)
+		chats = append(chats, row.namedChat(contacts))
 	}
 	d.updateChats(chats)
 	unread, err := b.unreadChats()
 	return chats, groups, unread, err
 }
 
-func (b backend) history(chats []chat, limit int) ([]message, bool, error) {
+func (b backend) recentMessages(chats []chat, limit int) ([]message, bool, error) {
 	var rows []message
 	// Each member can contribute the entire page. Keep only the newest rows
 	// across all members. The extra row tells us whether an older page exists.
@@ -300,6 +320,14 @@ func (b backend) history(chats []chat, limit int) ([]message, bool, error) {
 		if rows[i].UnsentAt != nil && rows[i].Text == "" && len(rows[i].Attachments) == 0 {
 			rows[i].Text = "[Unsent message]"
 		}
+	}
+	return rows, more, nil
+}
+
+func (b backend) history(chats []chat, limit int) ([]message, bool, error) {
+	rows, more, err := b.recentMessages(chats, limit)
+	if err != nil {
+		return nil, false, err
 	}
 	if err := b.loadEditEligibility(rows); err != nil {
 		return nil, false, err

@@ -4,6 +4,13 @@ go = "1.26"
 [tasks.build]
 run = "go build ./..."
 
+[tasks.install-cli]
+description = "Install the BubbleTerm binary without desktop files"
+run = '''
+mkdir -p "$HOME/.local/bin"
+go build -o "$HOME/.local/bin/bubbleterm" .
+'''
+
 [tasks.install]
 description = "Install the BubbleTerm binary and Omarchy launcher"
 run = '''

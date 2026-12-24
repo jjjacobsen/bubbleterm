@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -250,13 +249,7 @@ type ui struct {
 }
 
 func main() {
-	host := flag.String("host", "mac", "SSH hostname for Messages")
-	flag.Parse()
-	b := &backend{host: *host}
-	if err := errors.Join(runUI(b), b.close()); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	os.Exit(run(os.Args[1:]))
 }
 
 func runUI(b *backend) error {
