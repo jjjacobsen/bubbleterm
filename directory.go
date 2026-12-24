@@ -28,9 +28,12 @@ type directoryChat struct {
 	addresses []string
 }
 
+type contactCard struct{ store, row int }
+
 type contactName struct {
 	Name      string `json:"name"`
 	FirstName string `json:"first_name"`
+	card      contactCard
 }
 
 type contactsByAddress map[string]contactName
@@ -90,7 +93,7 @@ SELECT coalesce(nullif(trim(coalesce(r.ZFIRSTNAME, '') || ' ' ||
                             coalesce(r.ZMIDDLENAME || ' ', '') ||
                             coalesce(r.ZLASTNAME, '')), ''),
                 nullif(r.ZNICKNAME, ''), nullif(r.ZORGANIZATION, ''), r.ZNAME, '') AS name,
-       coalesce(r.ZFIRSTNAME, '') AS first_name, a.address
+       coalesce(r.ZFIRSTNAME, '') AS first_name, r.Z_PK AS card, a.address
 FROM addresses a JOIN ZABCDRECORD r ON r.Z_PK = a.owner
 WHERE a.address IS NOT NULL
 ORDER BY r.Z_PK`
@@ -187,9 +190,10 @@ done`
 	}
 	contacts := make(contactsByAddress)
 	d := json.NewDecoder(bytes.NewReader(out))
-	for {
+	for store := 1; ; store++ {
 		var rows []struct {
 			contactName
+			Card    int    `json:"card"`
 			Address string `json:"address"`
 		}
 		if err := d.Decode(&rows); err == io.EOF {
@@ -199,9 +203,21 @@ done`
 		}
 		for _, row := range rows {
 			address, err := normalizeAddress(row.Address)
-			if err == nil && contacts[address].Name == "" {
-				contacts[address] = contactName{strings.TrimSpace(row.Name), strings.TrimSpace(row.FirstName)}
+			if err != nil {
+				continue
 			}
+			card := contactCard{store, row.Card}
+			contact, found := contacts[address]
+			if !found {
+				contact.card = card
+			} else if contact.card != card {
+				// An address on multiple cards cannot prove a merge.
+				contact.card = contactCard{}
+			}
+			if contact.Name == "" {
+				contact.Name, contact.FirstName = strings.TrimSpace(row.Name), strings.TrimSpace(row.FirstName)
+			}
+			contacts[address] = contact
 		}
 	}
 }

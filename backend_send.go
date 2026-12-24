@@ -44,11 +44,12 @@ func sqlText(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
-func (b backend) send(id int, guid, text string) (string, error) {
+func (b backend) send(key draftKey, text string) (string, error) {
+	id, guid := key.chatID, key.chatGUID
 	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\x00') {
 		return "", errors.New("enter a non-empty text message without NUL bytes")
 	}
-	target, err := b.resolveSendTarget(id, guid)
+	target, err := b.resolveSendTarget(key)
 	if err != nil {
 		return "", err
 	}
@@ -64,7 +65,8 @@ func (b backend) send(id int, guid, text string) (string, error) {
 	return result, err
 }
 
-func (b backend) resolveSendTarget(id int, guid string) (sendTarget, error) {
+func (b backend) resolveSendTarget(key draftKey) (sendTarget, error) {
+	id, guid := key.chatID, key.chatGUID
 	if guid == "" {
 		return sendTarget{}, errors.New("selected chat has no Messages GUID. Refresh the chat list")
 	}
@@ -88,8 +90,15 @@ func (b backend) resolveSendTarget(id int, guid string) (sendTarget, error) {
 	if err != nil || len(addresses) != len(members) || len(members) == 0 || target.Account == "" || target.Services == "" {
 		return sendTarget{}, fmt.Errorf("chat %d has no verifiable account or participants", id)
 	}
-	if target.IsGroup == 0 && (len(members) != 1 || members[0] != target.Address) {
-		return sendTarget{}, fmt.Errorf("chat %d has no exact direct participant", id)
+	if target.IsGroup == 0 {
+		if len(members) != 1 || members[0] != target.Address {
+			return sendTarget{}, fmt.Errorf("chat %d has no exact direct participant", id)
+		}
+		if key.address != target.Address {
+			return sendTarget{}, fmt.Errorf("chat %d no longer matches the displayed destination", id)
+		}
+	} else if key.address != "" {
+		return sendTarget{}, fmt.Errorf("chat %d is no longer direct", id)
 	}
 	return target, nil
 }

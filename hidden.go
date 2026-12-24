@@ -20,7 +20,7 @@ func (m *ui) hiddenKey(k tea.KeyMsg) tea.Cmd {
 		}
 	case "h":
 		if len(m.hidden.chats) > 0 && !k.Paste {
-			m.toggleHidden(m.hidden.chats[m.hiddenIndex])
+			return m.toggleHidden(m.hidden.chats[m.hiddenIndex])
 		}
 	default:
 		if key == "J" || key == "K" {
@@ -31,14 +31,14 @@ func (m *ui) hiddenKey(k tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
-func (m *ui) toggleHidden(c chat) {
-	restore := m.focus == uiHidden
-	if err := m.hidden.toggle(c); err != nil {
+func (m *ui) toggleHidden(chats ...chat) tea.Cmd {
+	if err := m.hidden.toggle(chats...); err != nil {
 		m.actionErr = fmt.Errorf("toggle hidden chat: %w", err)
-		return
+		return nil
 	}
 	m.actionErr = nil
-	if restore && chatIndex(m.latestChats, c.ID) < 0 {
+	c := chats[0] // The hidden pane always restores one underlying chat.
+	if m.focus == uiHidden && chatIndex(m.latestChats, c.ID) < 0 {
 		if m.directoryChat != nil && m.directoryChat.ID == c.ID {
 			*m.directoryChat = c
 		}
@@ -49,7 +49,7 @@ func (m *ui) toggleHidden(c chat) {
 		}
 	}
 	m.hiddenIndex = min(m.hiddenIndex, max(0, len(m.hidden.chats)-1))
-	m.reselectChats()
+	return m.reselectChats()
 }
 
 func (m *ui) hiddenView() string {

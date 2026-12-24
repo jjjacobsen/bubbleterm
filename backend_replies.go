@@ -71,14 +71,19 @@ func (b backend) loadHistoryThreads(rows []message) error {
 	return nil
 }
 
-func (b backend) reply(id int, chatGUID, originGUID, text string) (string, error) {
+func (b backend) reply(key draftKey, text string) (string, error) {
+	id, chatGUID, originGUID := key.chatID, key.chatGUID, key.guid
 	if chatGUID == "" || originGUID == "" {
 		return "", errors.New("selected reply has no chat or message GUID")
 	}
 	if strings.TrimSpace(text) == "" || strings.ContainsAny(text, "\x00\ufffc") {
 		return "", errors.New("enter a non-empty reply without NUL bytes or attachment placeholders")
 	}
-	if _, err := b.open(); err != nil {
+	if key.address != "" {
+		if _, err := b.resolveSendTarget(key); err != nil {
+			return "", err
+		}
+	} else if _, err := b.open(); err != nil {
 		return "", err
 	}
 	guard, err := b.reserveSend("reply", chatGUID, originGUID, text)

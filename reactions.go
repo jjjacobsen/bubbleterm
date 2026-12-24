@@ -31,8 +31,7 @@ func (m *ui) chooseReaction(row historyRow) {
 	if item.GUID == "" || item.UnsentAt != nil {
 		return
 	}
-	target := reactionTarget{draftKey: m.plainDraftKey(), part: "0"}
-	target.guid = item.GUID
+	target := reactionTarget{draftKey: item.draftKey(), part: "0"}
 	if row.attachmentIndex >= 0 {
 		target.attachment = item.Attachments[row.attachmentIndex].Filename
 		if target.attachment == "" {
@@ -48,10 +47,8 @@ func (m *ui) chooseReaction(row historyRow) {
 }
 
 func (m *ui) reactionMessage(target reactionTarget) *message {
-	if target.chatKey() == m.plainDraftKey() {
-		if i := slices.IndexFunc(m.messages, func(item message) bool { return item.GUID == target.guid }); i >= 0 {
-			return &m.messages[i]
-		}
+	if i := slices.IndexFunc(m.messages, func(item message) bool { return item.draftKey() == target.draftKey }); i >= 0 {
+		return &m.messages[i]
 	}
 	return nil
 }
@@ -119,7 +116,7 @@ func (m *ui) finishReaction(err error) tea.Cmd {
 		})
 		m.actionErr = fmt.Errorf("chat %d: %w\nCheck Messages before retrying", target.chatID, err)
 	}
-	if target.chatKey() == m.plainDraftKey() {
+	if m.historyChat.contains(target.draftKey) {
 		// A watch refresh can have read the old reaction before the helper finished.
 		m.historyVersion++
 		m.setHistory(m.messages, false)
@@ -138,7 +135,7 @@ func (m *ui) ownReactionLabel(item message) string {
 		}
 	}
 	showPending := func(reaction *outgoingReaction) {
-		if reaction != nil && reaction.target.guid == item.GUID && reaction.target.chatKey() == m.plainDraftKey() {
+		if reaction != nil && reaction.target.draftKey == item.draftKey() {
 			symbol := "remove"
 			if reaction.kind != 0 {
 				symbol = (reactionEvent{Kind: reaction.kind}).symbol()

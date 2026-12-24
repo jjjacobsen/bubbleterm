@@ -13,7 +13,10 @@ import (
 )
 
 type flashTarget struct{ focus, index int }
-type flashID struct{ focus, item, attachment, link int }
+type flashID struct {
+	route                         draftKey
+	focus, item, attachment, link int
+}
 
 type flashResult struct {
 	flashTarget
@@ -115,10 +118,11 @@ func (m *ui) updateFlash(layout paneLayout) {
 			if i < 0 {
 				continue
 			}
-			name := ansi.Truncate(chatLabel(m.chats[i], m.chats), width, "")
+			c := m.chats[i]
+			name := ansi.Truncate(chatLabel(c.chat, m.chats), width, "")
 			if spans := flashMatches(pattern, name, &blocked); len(spans) > 0 {
 				s.targets = append(s.targets, flashResult{
-					flashTarget: flashTarget{uiChats, i}, id: flashID{focus: uiChats, item: m.chats[i].ID},
+					flashTarget: flashTarget{uiChats, i}, id: flashID{focus: uiChats, route: c.members[0].draftKey()},
 					jump: i, end: spans[0][1],
 				})
 			}
@@ -276,7 +280,8 @@ func (m *ui) matchVisibleHistory(pattern *regexp.Regexp, height int, blocked *[2
 					continue // whitespace discarded by wrapping
 				}
 			}
-			id := flashID{uiHistory, m.messages[line.messageIndex].ID, line.attachmentIndex, line.linkNumber}
+			item := m.messages[line.messageIndex]
+			id := flashID{item.chat, uiHistory, item.ID, line.attachmentIndex, line.linkNumber}
 			m.flash.targets = append(m.flash.targets, flashResult{
 				flashTarget: flashTarget{uiHistory, labelRow}, id: id, jump: first, end: labelEnd,
 			})

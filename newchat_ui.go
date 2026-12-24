@@ -275,10 +275,19 @@ func (m *ui) openDirectoryChat(c chat) tea.Cmd {
 		m.newChat.err = errHiddenChat
 		return nil
 	}
+	key := c.draftKey()
 	m.newChat, m.directoryChat, m.actionErr = nil, &c, nil
 	m.rebuildChats()
-	m.chatIndex = chatIndex(m.chats, c.ID)
-	return m.openSelectedChat(true)
+	i := m.conversationIndex(key)
+	if i < 0 {
+		m.chatIndex = min(m.chatIndex, max(0, len(m.chats)-1))
+		m.actionErr = errors.New("the selected chat changed. Refresh and select it again")
+		return nil
+	}
+	m.chatIndex = i
+	history := m.openSelectedChat(true)
+	m.destination = key
+	return history
 }
 
 func recipientLabel(option recipientOption, width int) string {

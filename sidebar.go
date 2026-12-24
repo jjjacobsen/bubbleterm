@@ -180,15 +180,15 @@ func (m *ui) chatLine(row int) string {
 		return ""
 	}
 	c := m.chats[index]
-	prefix := sidebarMark(chatMarkerCells(width), index == selected, m.chatUnread(c))
+	prefix := sidebarMark(chatMarkerCells(width), index == selected, m.conversationUnread(c))
 	if fitsChatAvatar(width) {
-		prefix += m.avatarCenter(c) + " "
+		prefix += m.avatarCenter(c.chat) + " "
 	}
 	textWidth := m.chatTextWidth()
 	if textWidth < 1 {
 		return prefix
 	}
-	name := chatLabel(c, m.chats)
+	name := chatLabel(c.chat, m.chats)
 	if m.search != nil && m.focus == uiChats {
 		if label, ok := m.search.chatLabels[index]; ok {
 			return prefix + m.search.highlight(index, label, textWidth)
@@ -214,7 +214,7 @@ func (m *ui) loadAvatars(height int) tea.Cmd {
 		if i := m.chatNameIndexAt(row); i >= 0 {
 			c := m.chats[i]
 			if _, cached := m.avatars[c.ID]; !cached {
-				chats = append(chats, c)
+				chats = append(chats, c.chat)
 			}
 		}
 	}

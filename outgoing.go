@@ -32,7 +32,10 @@ type sendFinished struct {
 }
 
 func (m *ui) plainDraftKey() draftKey {
-	return draftKey{chatID: m.historyChat.ID, chatGUID: m.historyChat.GUID}
+	if m.destination.chatID != 0 {
+		return m.destination
+	}
+	return m.historyChat.draftKey()
 }
 
 func (key draftKey) chatKey() draftKey {
@@ -73,16 +76,16 @@ func (send *outgoingSend) start(m *ui) tea.Cmd {
 		m.upload = upload
 		return tea.Batch(func() tea.Msg {
 			defer close(upload.updates)
-			guid, fileGUID, err := m.b.sendFile(key.chatID, key.chatGUID, body, file, upload.report)
+			guid, fileGUID, err := m.b.sendFile(key, body, file, upload.report)
 			return sendFinished{guid, fileGUID, err}
 		}, func() tea.Msg { return upload.wait(m.done) })
 	}
 	return func() tea.Msg {
 		if key.guid != "" {
-			guid, err := m.b.reply(key.chatID, key.chatGUID, key.guid, body)
+			guid, err := m.b.reply(key, body)
 			return sendFinished{guid: guid, err: err}
 		}
-		guid, err := m.b.send(key.chatID, key.chatGUID, body)
+		guid, err := m.b.send(key, body)
 		return sendFinished{guid: guid, err: err}
 	}
 }
@@ -106,7 +109,7 @@ func (m *ui) finishSend(msg sendFinished) tea.Cmd {
 	}
 	if deferred := m.deferredSendHistory; deferred != nil && m.currentHistory(*deferred) {
 		m.applyHistory(*deferred)
-	} else if send.key.chatKey() == m.plainDraftKey() {
+	} else if m.historyChat.contains(send.key) {
 		m.setHistory(m.messages, false)
 	}
 	m.deferredSendHistory = nil

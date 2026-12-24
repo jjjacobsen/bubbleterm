@@ -35,16 +35,17 @@ const (
 )
 
 type chatsLoaded struct {
-	chats  []chat
-	unread unreadPositions
-	err    error
+	chats    []chat
+	contacts contactChats
+	unread   unreadPositions
+	err      error
 }
 
 type historyLoaded struct {
-	id, limit, version int
-	messages           []message
-	more               bool
-	err                error
+	limit, version int
+	messages       []message
+	more           bool
+	err            error
 }
 
 type readRequest struct {
@@ -71,6 +72,7 @@ type readFailure struct {
 type draftKey struct {
 	chatID   int
 	chatGUID string
+	address  string
 	guid     string
 }
 
@@ -194,17 +196,20 @@ type ui struct {
 	width, height                   int
 	focus                           int
 	pins, hidden                    *chatStore
-	latestChats, chats              []chat
+	latestChats                     []chat
+	contactChats                    contactChats
+	chats                           []conversation
 	unreadChats                     unreadPositions
 	chatsRevision                   int
 	confirmedReads                  map[readTarget]readConfirmation
-	historyChat                     chat   // independent of the chat list cursor
-	directoryChat                   *chat  // keep a chat opened outside the recent list
-	restoredChats                   []chat // keep older unhidden chats available for this session
+	historyChat                     conversation // independent of the chat list cursor
+	destination                     draftKey     // an explicit choice for the open conversation
+	directoryChat                   *chat        // keep a chat opened outside the recent list
+	restoredChats                   []chat       // keep older unhidden chats available for this session
 	pinnedCount, chatIndex, chatTop int
 	chatScrolled, rowScrolled       bool // Wheel changes the viewport, not the selection.
 	hiddenIndex, hiddenTop          int
-	viewPending                     int // chat ID of a pending open
+	viewPending                     bool
 	viewing                         readRequest
 	queuedReads                     []readRequest
 	readFailure                     readFailure
@@ -349,8 +354,8 @@ func (m *ui) loadChats() tea.Cmd {
 	m.chatsBusy, m.chatsAgain, m.chatsErr = true, false, nil
 	m.chatsRevision++
 	return func() tea.Msg {
-		chats, unread, err := m.b.chats()
-		return chatsLoaded{chats, unread, err}
+		chats, contacts, unread, err := m.b.chats()
+		return chatsLoaded{chats, contacts, unread, err}
 	}
 }
 
@@ -366,10 +371,10 @@ func (m *ui) loadHistory() tea.Cmd {
 	if m.historyLimit == 0 {
 		m.historyLimit = historyPageSize
 	}
-	id, limit, version := m.historyChat.ID, m.historyLimit, m.historyVersion
+	members, limit, version := m.historyChat.members, m.historyLimit, m.historyVersion
 	return func() tea.Msg {
-		messages, more, err := m.b.history(id, limit)
-		return historyLoaded{id, limit, version, messages, more, err}
+		messages, more, err := m.b.history(members, limit)
+		return historyLoaded{limit, version, messages, more, err}
 	}
 }
 
@@ -379,7 +384,7 @@ func (m *ui) refresh() tea.Cmd {
 
 func (m *ui) openSelectedChat(markViewed bool) tea.Cmd {
 	c := m.chats[m.chatIndex]
-	changed := m.historyChat.ID != c.ID || m.historyChat.GUID != c.GUID
+	changed := !m.historyChat.sameMembers(c)
 	if changed {
 		m.clearHistory()
 	}
@@ -395,20 +400,24 @@ func (m *ui) openSelectedChat(markViewed bool) tea.Cmd {
 }
 
 func (m *ui) clearHistory() {
-	m.historyChat = chat{}
-	m.viewPending, m.historyAgain = 0, false
-	m.messages, m.rows, m.historySearch = nil, nil, nil
-	m.deferredSendHistory = nil
+	m.historyChat, m.destination = conversation{}, draftKey{}
+	m.resetHistory()
 	if !m.searchingChats() {
 		m.focus, m.search = uiChats, nil
 	}
+	m.editor = nil
+}
+
+func (m *ui) resetHistory() {
+	m.viewPending, m.historyAgain = false, false
+	m.messages, m.rows, m.historySearch = nil, nil, nil
+	m.deferredSendHistory = nil
 	clear(m.previews)
 	m.historyVersion++
 	m.historyLimit, m.moreHistory = 0, false
 	m.historyLatestID, m.historyLatestAt = 0, time.Time{}
 	m.rowIndex, m.rowTop, m.historyErr, m.historyFailed = 0, 0, nil, false
 	m.rowScrolled = false
-	m.editor = nil
 }
 
 func (m *ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -582,7 +591,7 @@ func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
 		if m.focus == uiCompose {
 			return nil, false
 		}
-		m.startCompose(draftKey{chatID: m.historyChat.ID}, "")
+		m.startCompose(m.plainDraftKey(), "")
 		return nil, true
 	}
 	index := m.rowTop + row
@@ -594,7 +603,7 @@ func (m *ui) click(k tea.MouseMsg) (tea.Cmd, bool) {
 }
 
 func (m *ui) currentHistory(msg historyLoaded) bool {
-	return msg.version == m.historyVersion && msg.limit == m.historyLimit && m.historyChat.ID == msg.id
+	return msg.version == m.historyVersion && msg.limit == m.historyLimit && m.historyChat.ID != 0
 }
 
 func (m *ui) applyHistory(msg historyLoaded) {
@@ -603,7 +612,7 @@ func (m *ui) applyHistory(msg historyLoaded) {
 	follow := m.followHistory(messages)
 	// Keep the loaded prefix when newer arrivals shift the window while browsing.
 	if msg.more && (m.rowIndex < len(m.rows)-1 || m.historyScrolledAway()) {
-		overlap := slices.IndexFunc(m.messages, func(item message) bool { return item.ID == messages[0].ID })
+		overlap := slices.IndexFunc(m.messages, func(item message) bool { return item.sameRow(messages[0]) })
 		if overlap > 0 {
 			messages = slices.Concat(m.messages[:overlap], messages)
 		}
@@ -658,10 +667,13 @@ func (m *ui) chatUnread(c chat) bool {
 	})
 }
 
+func (m *ui) conversationUnread(c conversation) bool {
+	return slices.ContainsFunc(c.members, m.chatUnread)
+}
+
 func (m *ui) requestViewChat() {
-	c := m.historyChat
-	if m.chatUnread(c) && (len(m.rows) == 0 || m.atLatestMessage()) {
-		m.viewPending, m.actionErr = c.ID, nil
+	if m.conversationUnread(m.historyChat) && (len(m.rows) == 0 || m.atLatestMessage()) {
+		m.viewPending, m.actionErr = true, nil
 	}
 }
 
@@ -685,36 +697,37 @@ func (m *ui) maybeViewChat() tea.Cmd {
 	if len(m.queuedReads) > 0 {
 		request := m.queuedReads[0]
 		m.queuedReads = m.queuedReads[1:]
-		if m.viewPending == request.target.id {
-			m.viewPending = 0
-		}
 		// Only the Mac can tell whether the destination is still unread.
 		return m.markRead(request)
 	}
-	id := m.viewPending
-	if id == 0 {
+	if !m.viewPending {
 		return nil
 	}
 	if m.focus != uiHistory || m.search != nil || m.flash != nil || m.terminalBlurred ||
-		m.historyChat.ID != id || !m.chatUnread(m.historyChat) || m.historyScrolledAway() ||
+		!m.conversationUnread(m.historyChat) || m.historyScrolledAway() ||
 		(len(m.rows) > 0 && !m.atLatestMessage()) {
-		m.viewPending = 0
+		m.viewPending = false
 		return nil
 	}
 	// Refreshes may resolve a chat as already read or move the latest message.
 	if m.chatsBusy || m.historyBusy {
 		return nil
 	}
-	m.viewPending = 0
+	m.viewPending = false
 	if m.chatsFailed || m.historyFailed {
 		return nil
 	}
-	target := m.historyChat.readTarget()
-	if !m.atLatestMessage() {
-		m.readFailure = readFailure{target, fmt.Errorf("could not mark chat %d read: latest message is not available", id)}
-		return nil
+	for _, c := range m.historyChat.members {
+		if !m.chatUnread(c) {
+			continue
+		}
+		if slices.ContainsFunc(m.messages, func(item message) bool { return item.chat == c.draftKey() }) {
+			m.queueRead(c.readTarget(), "")
+		} else if len(m.historyChat.members) == 1 {
+			m.readFailure = readFailure{c.readTarget(), fmt.Errorf("could not mark chat %d read: latest message is not available", c.ID)}
+		}
 	}
-	return m.markRead(readRequest{target: target, through: m.unreadChats[target]})
+	return m.maybeViewChat()
 }
 
 func (m *ui) markRead(request readRequest) tea.Cmd {
@@ -744,33 +757,32 @@ func (m *ui) update(msg tea.Msg) tea.Cmd {
 		}
 	case chatsLoaded:
 		m.chatsBusy, m.chatsErr, m.chatsFailed = false, msg.err, msg.err != nil
+		var history tea.Cmd
 		if msg.err == nil {
-			m.latestChats, m.unreadChats = msg.chats, msg.unread
+			m.latestChats, m.contactChats, m.unreadChats = msg.chats, msg.contacts, msg.unread
 			for target, confirmed := range m.confirmedReads {
 				if m.chatsRevision > confirmed.chatsRevision {
 					delete(m.confirmedReads, target)
 				}
 			}
-			if err := m.pins.refresh(m.latestChats); err != nil {
-				m.actionErr = fmt.Errorf("refresh pinned chats: %w", err)
-			}
 			if err := m.hidden.refresh(m.latestChats); err != nil {
 				m.actionErr = fmt.Errorf("refresh hidden chats: %w", err)
 			}
-			m.reselectChats()
+			history = m.reselectChats()
 			if m.search != nil && m.searchingChats() {
 				m.updateSearch()
 			}
 		}
 		if m.chatsAgain {
-			return m.loadChats()
+			return tea.Batch(m.loadChats(), history)
 		}
+		return history
 	case historyLoaded:
 		m.historyBusy = false
 		if m.currentHistory(msg) {
 			m.historyErr, m.historyFailed = msg.err, msg.err != nil
 			if msg.err == nil {
-				if m.sending != nil && m.sending.key.chatKey() == m.plainDraftKey() {
+				if m.sending != nil && m.historyChat.contains(m.sending.key) {
 					// A watch snapshot can contain the send before its GUID is known.
 					m.deferredSendHistory = &msg
 				} else {
@@ -916,17 +928,22 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 	if m.focus == uiChats {
 		c = m.chats[m.chatIndex]
 	}
-	id := c.ID
 	if (m.focus == uiChats || m.focus == uiHistory) && (key == "m" || key == "M") && !k.Paste {
 		m.resumeSelection()
-		if m.chatUnread(c) {
-			target := c.readTarget()
-			if m.readFailure.target == target {
-				m.readFailure = readFailure{}
+		for _, member := range c.members {
+			if m.chatUnread(member) {
+				target := member.readTarget()
+				if m.readFailure.target == target {
+					m.readFailure = readFailure{}
+				}
+				m.actionErr = nil
+				m.queueRead(target, "")
 			}
-			m.actionErr = nil
-			m.queueRead(target, "")
 		}
+		return nil
+	}
+	if (m.focus == uiCompose || m.focus == uiHistory) && key == "ctrl+t" && !k.Paste {
+		m.switchDestination()
 		return nil
 	}
 	if (m.focus == uiChats || m.focus == uiHistory || m.focus == uiCompose) && (key == "alt+j" || key == "alt+k") {
@@ -957,20 +974,20 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 			return m.openSelectedChat(true)
 		case "i":
 			history := m.openSelectedChat(false)
-			m.startCompose(draftKey{chatID: id}, "")
+			m.startCompose(m.plainDraftKey(), "")
 			return history
 		case "p", "P":
 			m.chatScrolled = false
-			if err := m.pins.toggle(m.chats[m.chatIndex]); err != nil {
+			if err := m.pins.togglePin(c); err != nil {
 				m.actionErr = fmt.Errorf("toggle pin: %w", err)
 				return nil
 			}
 			m.actionErr = nil
-			m.reselectChats()
+			return m.reselectChats()
 		case "h":
 			if !k.Paste {
 				m.chatScrolled = false
-				m.toggleHidden(m.chats[m.chatIndex])
+				return m.toggleHidden(c.members...)
 			}
 		default:
 			m.moveChat(key)
@@ -984,14 +1001,14 @@ func (m *ui) key(k tea.KeyMsg) tea.Cmd {
 		case "tab", "esc", "left":
 			m.focus = uiChats
 		case "i":
-			m.startCompose(draftKey{chatID: id}, "")
+			m.startCompose(m.plainDraftKey(), "")
 		case "R":
 			if m.hasSelectedMessage() {
-				m.startReply(id, m.messages[m.rows[m.rowIndex].messageIndex])
+				m.startReply(m.messages[m.rows[m.rowIndex].messageIndex])
 			}
 		case "e":
 			if !m.writing && m.hasSelectedMessage() {
-				m.startEdit(id, m.messages[m.rows[m.rowIndex].messageIndex])
+				m.startEdit(m.messages[m.rows[m.rowIndex].messageIndex])
 			}
 		case "c", "C":
 			if m.hasSelectedMessage() {
@@ -1085,59 +1102,67 @@ func (m *ui) selectedLink() string {
 	return ""
 }
 
-func (m *ui) reselectChats() {
-	selected := 0
+func (m *ui) reselectChats() tea.Cmd {
+	var selected draftKey
 	if len(m.chats) > 0 {
-		selected = m.chats[m.chatIndex].ID
+		selected = m.chats[m.chatIndex].draftKey()
 	}
 	m.rebuildChats()
-	if i := chatIndex(m.chats, selected); i >= 0 {
+	if i := m.conversationIndex(selected); i >= 0 {
 		m.chatIndex = i
 	} else {
 		m.chatIndex = min(m.chatIndex, max(0, len(m.chats)-1))
 	}
-	if m.historyChat.ID != 0 {
-		if i := chatIndex(m.chats, m.historyChat.ID); i >= 0 && m.chats[i].GUID == m.historyChat.GUID {
-			m.historyChat = m.chats[i]
-		} else {
-			m.clearHistory()
-		}
+	if m.historyChat.ID == 0 {
+		return nil
 	}
-}
-
-func (m *ui) rebuildChats() {
-	latest := m.latestChats
-	if opened := m.directoryChat; opened != nil {
-		if i := chatIndex(latest, opened.ID); i >= 0 {
-			*opened = latest[i]
-		} else {
-			latest = append(slices.Clip(latest), *opened)
-		}
+	preferred := m.plainDraftKey()
+	switch m.focus {
+	case uiCompose:
+		preferred = m.composeDraft
+	case uiReact:
+		preferred = m.reactionChoice.draftKey
+	case uiEdit:
+		preferred = m.editor.target
 	}
-	if len(m.restoredChats) > 0 {
-		latest = slices.Clone(latest)
-		for i, c := range m.restoredChats {
-			j := chatIndex(latest, c.ID)
-			if j >= 0 {
-				m.restoredChats[i] = latest[j]
-			} else {
-				latest = append(latest, c)
+	i := m.conversationIndex(preferred)
+	if i < 0 {
+		i = m.conversationIndex(m.historyChat.draftKey())
+	}
+	if i < 0 {
+		for _, member := range m.historyChat.members {
+			if i = m.conversationIndex(member.draftKey()); i >= 0 {
+				break
 			}
 		}
 	}
-	m.chats = m.chats[:0]
-	for _, c := range m.pins.order(latest) {
-		if !m.hidden.contains(c) {
-			m.chats = append(m.chats, c)
-		}
+	if i < 0 {
+		m.clearHistory()
+		return nil
 	}
-	m.pinnedCount = 0
-	for _, c := range m.chats {
-		if !m.pins.contains(c) {
-			break
-		}
-		m.pinnedCount++
+	c := m.chats[i]
+	changed := !m.historyChat.sameMembers(c)
+	m.historyChat = c
+	if !c.contains(m.destination) {
+		m.destination = draftKey{}
 	}
+	if !changed {
+		return nil
+	}
+	m.resetHistory()
+	switch {
+	case m.focus == uiCompose && !c.contains(m.composeDraft):
+		m.focus = uiHistory
+	case m.focus == uiReact && !c.contains(m.reactionChoice.draftKey):
+		m.focus = uiHistory
+	case m.focus == uiEdit && !c.contains(m.editor.target):
+		m.focus, m.editor = uiHistory, nil
+	}
+	m.setHistory(nil, true)
+	if m.search != nil && m.focus == uiHistory {
+		m.updateSearch()
+	}
+	return m.loadHistory()
 }
 
 func isMoveKey(key string) bool {
@@ -1205,40 +1230,39 @@ func (r historyRow) sameItem(other historyRow) bool {
 }
 
 func (m *ui) startCompose(key draftKey, replyContext string) {
-	key.chatGUID = m.historyChat.GUID
 	m.focus, m.composeDraft, m.replyContext = uiCompose, key, replyContext
 	if m.drafts[key] == nil {
 		m.drafts[key] = &messageDraft{}
 	}
 }
 
-func (m *ui) startReply(id int, item message) {
-	guid := item.GUID
+func (m *ui) startReply(item message) {
+	key := item.draftKey()
 	if item.Thread.GUID != "" {
 		if !item.Thread.canContinue() {
 			m.actionErr = errors.New("reply helper cannot continue this message part")
 			return
 		}
 		// Messages keeps replies under the original message, not the selected reply.
-		guid = item.Thread.GUID
+		key.guid = item.Thread.GUID
 		var root *message
-		if i := slices.IndexFunc(m.messages, func(item message) bool { return item.GUID == guid }); i >= 0 {
+		if i := slices.IndexFunc(m.messages, func(item message) bool { return item.draftKey() == key }); i >= 0 {
 			root = &m.messages[i]
 		}
-		m.startCompose(draftKey{chatID: id, guid: guid}, threadLabel(item.Thread, root))
-	} else if guid != "" {
-		m.startCompose(draftKey{chatID: id, guid: guid}, replyMessageLabel(item))
+		m.startCompose(key, threadLabel(item.Thread, root))
+	} else if key.guid != "" {
+		m.startCompose(key, replyMessageLabel(item))
 	}
 }
 
-func (m *ui) startEdit(id int, item message) {
+func (m *ui) startEdit(item message) {
 	if !item.Editable || !item.withinEditWindow() {
 		m.actionErr = errors.New("select an editable iMessage you sent in the last 15 minutes")
 		return
 	}
 	text := []rune(item.Text)
 	m.editor = &messageEdit{
-		target: draftKey{chatID: id, guid: item.GUID}, original: item.Text, created: item.CreatedAt,
+		target: item.draftKey(), original: item.Text, created: item.CreatedAt,
 		draft: messageDraft{text: text, cursor: len(text)},
 	}
 	m.focus, m.actionErr = uiEdit, nil
@@ -1409,6 +1433,17 @@ func (m *ui) sendDraft(key draftKey, draft *messageDraft) {
 		}
 		text = ""
 	}
+	if !m.historyChat.IsGroup {
+		label := m.historyChat.destinationLabel(key)
+		switch {
+		case label == "":
+			m.actionErr = errors.New("the selected chat has no exact destination")
+			return
+		case m.height < 2 || m.width < ansi.StringWidth(label):
+			m.actionErr = errors.New("resize the terminal to show the full send destination")
+			return
+		}
+	}
 	m.queueSend(key, draft, text)
 }
 
@@ -1528,11 +1563,12 @@ func threadLabel(thread threadOrigin, root *message) string {
 func (m *ui) setHistory(messages []message, follow bool) {
 	follow = follow || len(m.rows) == 0
 	var old historyRow
-	var selectedID, offset int
+	var selectedMessage message
+	var offset int
 	if !follow {
 		old = m.rows[m.rowIndex]
 		if old.messageIndex >= 0 {
-			selectedID = m.messages[old.messageIndex].ID
+			selectedMessage = m.messages[old.messageIndex]
 		}
 		if old.attachmentIndex < 0 && old.linkNumber == 0 {
 			for row := m.rowIndex - 1; row >= 0 && m.rows[row].sameItem(old); row-- {
@@ -1549,9 +1585,9 @@ func (m *ui) setHistory(messages []message, follow bool) {
 	isGroup := m.historyChat.IsGroup
 	var prev time.Time
 	var prevSender string
-	byGUID := make(map[string]*message, len(messages))
+	byKey := make(map[draftKey]*message, len(messages))
 	for i := range messages {
-		byGUID[messages[i].GUID] = &messages[i]
+		byKey[messages[i].draftKey()] = &messages[i]
 	}
 	for i, item := range messages {
 		at := item.CreatedAt.Local()
@@ -1562,7 +1598,9 @@ func (m *ui) setHistory(messages []message, follow bool) {
 		prev = at
 		start := len(m.rows)
 		if item.Thread.GUID != "" {
-			label := threadLabel(item.Thread, byGUID[item.Thread.GUID])
+			root := item.chat
+			root.guid = item.Thread.GUID
+			label := threadLabel(item.Thread, byKey[root])
 			m.rows = append(m.rows, historyRow{messageIndex: i, attachmentIndex: -1, text: ansi.Truncate("↳ "+label, width, "")})
 		}
 		var sender, senderID string
@@ -1599,8 +1637,8 @@ func (m *ui) setHistory(messages []message, follow bool) {
 			m.appendHistoryText(i, 0, prefix, text, width, searchable)
 			sender, reaction = "", ""
 		}
-		restore := !follow && ((old.messageIndex >= 0 && item.ID == selectedID) ||
-			(old.outgoing != nil && item.FromMe && item.GUID != "" && item.GUID == old.outgoingGUID()))
+		restore := !follow && ((old.messageIndex >= 0 && item.sameRow(selectedMessage)) ||
+			(old.outgoing != nil && item.chat == old.outgoing.key.chatKey() && item.FromMe && item.GUID != "" && item.GUID == old.outgoingGUID()))
 		if restore {
 			selected = start + min(offset, max(0, len(m.rows)-start-1))
 		}
@@ -1666,13 +1704,16 @@ func (m *ui) setHistory(messages []message, follow bool) {
 		}
 	}
 	for _, send := range m.outgoing {
-		if send.key.chatKey() != m.plainDraftKey() {
+		if !m.historyChat.contains(send.key) {
 			continue
 		}
-		if item := byGUID[send.guid]; send.guid != "" && item != nil && item.FromMe {
+		key := send.key.chatKey()
+		key.guid = send.guid
+		if item := byKey[key]; send.guid != "" && item != nil && item.FromMe {
 			send.body = ""
 		}
-		if item := byGUID[send.fileGUID]; send.fileGUID != "" && item != nil && item.FromMe && len(item.Attachments) > 0 {
+		key.guid = send.fileGUID
+		if item := byKey[key]; send.fileGUID != "" && item != nil && item.FromMe && len(item.Attachments) > 0 {
 			send.file = nil
 		}
 		if send.body != "" && (send.err == nil || send.guid != "") {
@@ -1898,8 +1939,8 @@ func (m *ui) mainView() string {
 	}
 	title := "History"
 	if c := m.historyChat; c.ID != 0 {
-		title = chatLabel(c, m.chats)
-		if m.chatUnread(c) && m.sidebarWidth() == 0 {
+		title = chatLabel(c.chat, m.chats)
+		if m.conversationUnread(c) && m.sidebarWidth() == 0 {
 			title = "• " + title
 		}
 	}
@@ -2022,31 +2063,52 @@ func (m *ui) hasComposer() bool {
 }
 
 func (m *ui) footer() string {
+	if m.search != nil || m.flash != nil {
+		return m.footerContent(m.width)
+	}
+	var destination string
+	switch {
+	case m.focus == uiCompose:
+		destination = m.historyChat.destinationLabel(m.composeDraft)
+	case m.focus == uiHistory && len(m.historyChat.members) > 1:
+		destination = m.historyChat.destinationLabel(m.plainDraftKey())
+	}
+	if destination == "" {
+		return m.footerContent(m.width)
+	}
+	room := m.width - ansi.StringWidth(destination) - 2
+	if room <= 0 {
+		return ansi.Truncate(destination, m.width, "…")
+	}
+	return destination + "  " + m.footerContent(room)
+}
+
+func (m *ui) footerContent(width int) string {
 	if m.flash != nil {
-		return m.flash.prompt(m.width)
+		return m.flash.prompt(width)
 	}
 	if m.search != nil {
-		return ansi.Truncate(m.search.prompt(m.width), m.width, "")
+		return ansi.Truncate(m.search.prompt(width), width, "")
 	}
 	if m.focus == uiReact {
-		return ansi.Truncate(m.footerKeys(), m.width, "…")
+		return ansi.Truncate(m.footerKeys(), width, "…")
 	}
 	if prefix, err := m.footerError(); err != nil {
 		firstLine, _, _ := strings.Cut((*err).Error(), "\n")
 		hints := "  Esc Dismiss  F2 Details"
-		if m.width < 40 {
+		if width < 40 {
 			hints = "  Esc  F2"
 		}
-		if m.width < 16 {
+		if width < 16 {
 			hints = ""
 		}
-		return ansi.Truncate(prefix+oneLine(firstLine), min(64, m.width-len(hints)), "…") + hints
+		return ansi.Truncate(prefix+oneLine(firstLine), min(64, width-len(hints)), "…") + hints
 	}
 	text := m.pendingStatus()
 	if text == "" {
 		text = m.footerKeys()
 	}
-	return ansi.Truncate(text, m.width, "…")
+	return ansi.Truncate(text, width, "…")
 }
 
 func (m *ui) footerKeys() string {
@@ -2063,6 +2125,9 @@ func (m *ui) footerKeys() string {
 		return "? Help  Esc Back"
 	case uiHistory:
 		keys := "? Help  i Compose  / Search  s Flash  Esc Chats"
+		if len(m.historyChat.members) > 1 {
+			keys = "Ctrl+T Destination  " + keys
+		}
 		a, link := m.selectedAttachment(), m.selectedLink()
 		switch {
 		case a.isPhoto():
@@ -2071,7 +2136,7 @@ func (m *ui) footerKeys() string {
 			keys += "  Enter Play"
 		case link != "":
 			keys += "  Enter Link"
-		case m.atLatestMessage() && m.chatUnread(m.historyChat) && m.rows[m.rowIndex].attachmentIndex < 0:
+		case m.atLatestMessage() && m.conversationUnread(m.historyChat) && m.rows[m.rowIndex].attachmentIndex < 0:
 			keys += "  Enter Read"
 		}
 		if m.moreHistory {
@@ -2092,6 +2157,9 @@ func (m *ui) footerKeys() string {
 		}
 		if m.composeDraft.guid == "" {
 			keys += "  Ctrl+O Attach"
+			if len(m.historyChat.members) > 1 {
+				keys = "Ctrl+T Destination  " + keys
+			}
 		}
 		return keys
 	case uiEdit:
@@ -2254,13 +2322,17 @@ func pad(s string, width int) string {
 	return s + strings.Repeat(" ", width-ansi.StringWidth(s))
 }
 
-func chatLabel(c chat, chats []chat) string {
+func chatLabel[T interface{ baseChat() chat }](c chat, chats []T) string {
 	name := chatName(c)
-	if !slices.ContainsFunc(chats, func(other chat) bool { return other.ID != c.ID && chatName(other) == name }) {
+	if !slices.ContainsFunc(chats, func(item T) bool {
+		other := item.baseChat()
+		return other.ID != c.ID && chatName(other) == name
+	}) {
 		return name
 	}
 	address := oneLine(c.Identifier)
-	if address == "" || slices.ContainsFunc(chats, func(other chat) bool {
+	if address == "" || slices.ContainsFunc(chats, func(item T) bool {
+		other := item.baseChat()
 		return other.ID != c.ID && chatName(other) == name && oneLine(other.Identifier) == address
 	}) {
 		return fmt.Sprintf("%s · %d", name, c.ID)

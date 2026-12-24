@@ -12,11 +12,12 @@ import (
 	"syscall"
 )
 
-func (b backend) sendFile(id int, chatGUID, caption string, file draftFile, progress func(int64)) (captionGUID, fileGUID string, err error) {
+func (b backend) sendFile(key draftKey, caption string, file draftFile, progress func(int64)) (captionGUID, fileGUID string, err error) {
+	id, chatGUID := key.chatID, key.chatGUID
 	if strings.ContainsRune(caption, '\x00') {
 		return "", "", errors.New("attachment caption contains a NUL byte")
 	}
-	target, err := b.resolveSendTarget(id, chatGUID)
+	target, err := b.resolveSendTarget(key)
 	if err != nil {
 		return "", "", err
 	}
@@ -39,7 +40,7 @@ func (b backend) sendFile(id int, chatGUID, caption string, file draftFile, prog
 	}
 	var captionErr error
 	if caption != "" {
-		captionGUID, captionErr = b.send(id, chatGUID, caption)
+		captionGUID, captionErr = b.send(key, caption)
 		if captionGUID == "" {
 			return "", "", errors.Join(fmt.Errorf("attachment not sent: %w", captionErr), releaseSend(guard))
 		}

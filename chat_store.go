@@ -76,15 +76,25 @@ func (p *chatStore) containsID(id int) bool {
 	return chatIndex(p.chats, id) >= 0
 }
 
-func (p *chatStore) toggle(c chat) error {
+func (p *chatStore) toggle(members ...chat) error {
 	chats := slices.Clone(p.chats)
-	if i := chatIndex(chats, c.ID); i >= 0 {
-		chats = slices.Delete(chats, i, i+1)
-	} else {
-		chats = append(chats, c)
+	for _, c := range members {
+		if i := chatIndex(chats, c.ID); i >= 0 {
+			chats = slices.Delete(chats, i, i+1)
+		} else {
+			chats = append(chats, c)
+		}
 	}
-
 	return p.save(chats)
+}
+
+func (p *chatStore) togglePin(c conversation) error {
+	if !c.pinned {
+		return p.toggle(c.chat)
+	}
+	return p.save(slices.DeleteFunc(slices.Clone(p.chats), func(pinned chat) bool {
+		return chatIndex(c.members, pinned.ID) >= 0
+	}))
 }
 
 func (p *chatStore) refresh(current []chat) error {

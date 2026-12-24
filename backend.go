@@ -43,6 +43,17 @@ type message struct {
 	Thread          threadOrigin             `json:"-"`
 	MyReactions     map[string]reactionEvent `json:"-"`
 	OtherReactions  string                   `json:"-"`
+	chat            draftKey
+}
+
+func (m message) draftKey() draftKey {
+	key := m.chat
+	key.guid = m.GUID
+	return key
+}
+
+func (m message) sameRow(other message) bool {
+	return m.ID == other.ID && m.chat == other.chat
 }
 
 const imsgPath = "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH "
@@ -216,7 +227,7 @@ func readRows[T any](b backend, op, remote string) ([]T, error) {
 	}
 }
 
-func (b backend) chats() ([]chat, unreadPositions, error) {
+func (b backend) chats() ([]chat, contactChats, unreadPositions, error) {
 	type listedChat struct {
 		chat
 		DisplayName  string   `json:"display_name"`
@@ -224,28 +235,29 @@ func (b backend) chats() ([]chat, unreadPositions, error) {
 	}
 	rows, err := readRows[listedChat](b, "list chats", "chats --limit 100 --json")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	chats := make([]chat, 0, len(rows))
 	session, err := b.session()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	d := &session.notificationDirectory
-	var contacts contactsByAddress
+	if ready := d.refresh(b.readContacts); ready != nil {
+		<-ready
+	}
+	d.mu.Lock()
+	contacts := d.names
+	d.mu.Unlock()
+	groups, err := b.contactChats(contacts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	chats := make([]chat, 0, len(rows))
 	for _, row := range rows {
 		c := row.chat
 		name := strings.TrimSpace(c.Name)
 		if c.IsGroup && len(row.Participants) != 0 && strings.TrimSpace(row.DisplayName) == "" &&
 			(name == "" || name == c.Identifier || name == c.GUID) {
-			if contacts == nil {
-				if ready := d.refresh(b.readContacts); ready != nil {
-					<-ready
-				}
-				d.mu.Lock()
-				contacts = d.names
-				d.mu.Unlock()
-			}
 			if name := contacts.groupName(row.Participants); name != "" {
 				c.Name = name
 			}
@@ -254,20 +266,32 @@ func (b backend) chats() ([]chat, unreadPositions, error) {
 	}
 	d.updateChats(chats)
 	unread, err := b.unreadChats()
-	if err != nil {
-		return nil, nil, err
-	}
-	return chats, unread, nil
+	return chats, groups, unread, err
 }
 
-func (b backend) history(id, limit int) ([]message, bool, error) {
-	// imsg has no row cursor. The extra row tells us whether another page exists.
-	rows, err := readRows[message](b, "read history", fmt.Sprintf("history --chat-id %d --limit %d --attachments --json", id, limit+1))
-	if err != nil {
-		return nil, false, err
+func (b backend) history(chats []chat, limit int) ([]message, bool, error) {
+	var rows []message
+	// Each member can contribute the entire page. Keep only the newest rows
+	// across all members. The extra row tells us whether an older page exists.
+	for _, c := range chats {
+		items, err := readRows[message](b, "read history", fmt.Sprintf("history --chat-id %d --limit %d --attachments --json", c.ID, limit+1))
+		if err != nil {
+			return nil, false, fmt.Errorf("chat %d: %w", c.ID, err)
+		}
+		key := c.draftKey()
+		for i := range items {
+			items[i].chat = key
+		}
+		rows = append(rows, items...)
 	}
+	slices.SortStableFunc(rows, func(a, b message) int {
+		if order := a.CreatedAt.Compare(b.CreatedAt); order != 0 {
+			return order
+		}
+		return a.ID - b.ID
+	})
 	more := len(rows) > limit
-	rows = rows[:min(len(rows), limit)]
+	rows = rows[max(0, len(rows)-limit):]
 	for i := range rows {
 		rows[i].Attachments = visibleAttachments(rows[i].Attachments)
 		if rows[i].SenderName == "" {
@@ -289,7 +313,6 @@ func (b backend) history(id, limit int) ([]message, bool, error) {
 	if err := b.loadHistoryThreads(rows); err != nil {
 		return nil, false, err
 	}
-	slices.Reverse(rows)
 	return rows, more, nil
 }
 

@@ -18,6 +18,7 @@ type historySearchBlock struct {
 }
 
 type searchHit struct {
+	route            draftKey
 	id, part, offset int // stable across wrapping and refreshes
 	first, last      int // chat index or wrapped history row range
 }
@@ -118,10 +119,14 @@ func (m *ui) updateSearch() {
 	switch m.focus {
 	case uiChats:
 		index = m.chatIndex
-		m.matchChats(pattern, m.chats)
+		for i, c := range m.chats {
+			s.matchChat(pattern, i, chatLabel(c.chat, m.chats), c.members)
+		}
 	case uiHidden:
 		index = m.hiddenIndex
-		m.matchChats(pattern, m.hidden.chats)
+		for i, c := range m.hidden.chats {
+			s.matchChat(pattern, i, chatLabel(c, m.hidden.chats), []chat{c})
+		}
 	default:
 		m.matchHistory(pattern)
 	}
@@ -130,7 +135,7 @@ func (m *ui) updateSearch() {
 	}
 	if hadHit {
 		s.active = slices.IndexFunc(s.hits, func(hit searchHit) bool {
-			return hit.id == previous.id && hit.part == previous.part && hit.offset == previous.offset
+			return hit.route == previous.route && hit.id == previous.id && hit.part == previous.part && hit.offset == previous.offset
 		})
 	}
 	if s.active < 0 {
@@ -138,25 +143,27 @@ func (m *ui) updateSearch() {
 	}
 }
 
-func (m *ui) matchChats(pattern *regexp.Regexp, chats []chat) {
-	s := m.search
-	for i, c := range chats {
-		name := chatLabel(c, chats)
-		for _, field := range []string{name, oneLine(c.Name), oneLine(c.Identifier), strconv.Itoa(c.ID)} {
-			matches := pattern.FindAllStringIndex(field, -1)
-			if len(matches) == 0 {
-				continue
+func (s *paneSearch) matchChat(pattern *regexp.Regexp, i int, name string, members []chat) {
+	match := func(c chat, field, prefix string) bool {
+		spans := pattern.FindAllStringIndex(field, -1)
+		if len(spans) == 0 {
+			return false
+		}
+		s.chatLabels[i] = prefix + field
+		for _, span := range spans {
+			s.spans[i] = append(s.spans[i], searchSpan{len(prefix) + span[0], len(prefix) + span[1], len(s.hits)})
+		}
+		s.hits = append(s.hits, searchHit{route: c.draftKey(), first: i, last: i})
+		return true
+	}
+	if match(members[0], name, "") {
+		return
+	}
+	for _, c := range members {
+		for _, field := range []string{oneLine(c.Name), oneLine(c.Identifier), strconv.Itoa(c.ID)} {
+			if match(c, field, name+" · ") {
+				return
 			}
-			prefix := ""
-			if field != name {
-				prefix = name + " · "
-			}
-			s.chatLabels[i] = prefix + field
-			for _, span := range matches {
-				s.spans[i] = append(s.spans[i], searchSpan{len(prefix) + span[0], len(prefix) + span[1], len(s.hits)})
-			}
-			s.hits = append(s.hits, searchHit{id: c.ID, first: i, last: i})
-			break
 		}
 	}
 }
@@ -190,7 +197,8 @@ func (m *ui) matchHistory(pattern *regexp.Regexp) {
 			}
 			if first >= 0 {
 				line := m.rows[first]
-				s.hits = append(s.hits, searchHit{m.messages[line.messageIndex].ID, line.linkNumber, span[0], first, last})
+				item := m.messages[line.messageIndex]
+				s.hits = append(s.hits, searchHit{item.chat, item.ID, line.linkNumber, span[0], first, last})
 			}
 		}
 	}

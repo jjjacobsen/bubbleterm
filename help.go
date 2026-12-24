@@ -33,7 +33,7 @@ Alt+J/K  Also works while composing. Keeps your draft
 n/N  Start a new chat
 p/P  Pin or unpin chat
 m/M  Mark selected chat read (or opened chat from history)
-h  Hide chat
+h  Hide chat (all visible destinations in a merged entry)
 H  Show hidden chats
 
 HIDDEN CHATS
@@ -43,7 +43,8 @@ H or Esc  Return to chats
 
 HISTORY
 i  Compose (also in chats)
-R  Reply in a thread
+Ctrl+T  Switch destination in merged history or a new-message draft
+R  Reply in a thread (uses that message's original chat)
 r  Open reactions
 e  Edit an eligible sent iMessage
 c/C  Copy message
@@ -58,6 +59,8 @@ REACTIONS
 Esc  Return to history
 
 COMPOSE, REPLY, AND EDIT
+Check the full To: address in the footer before sending
+Ctrl+T  Switch destination without moving the current draft
 Enter  Send message or save edit and return to history
 Shift+Enter  Insert a new line
 Esc or Tab  Leave draft or cancel edit
